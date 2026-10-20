@@ -29,6 +29,7 @@ import { CARD_COVERAGE_SPLICES, CARD_SPLICES, DEPTH_CUT_SPLICES } from './cards'
 import { CLEAR_FRAGMENT, CLEAR_STRUCT_SPLICE, CLEAR_VERTEX_SPLICES } from './clear';
 import { SOFT_TONE_WGSL, TOON_MID, TOON_RAMP_WGSL, TOON_SHADE, TOON_SUN } from './toon';
 import { DITHER_WGSL } from './dither';
+import { FOCUS_WGSL } from './focus';
 
 /** What a permutation of the scene shader may leave out. */
 export interface SceneVariant {
@@ -1520,3 +1521,244 @@ fn hash(p: vec2f) -> f32 {
   return vec4f(clamp(d, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 `;
+
+/**
+ * The focus (focus.ts), in three passes over the frame before the post chain sees it, so the bloom, the tone, the
+ * vignette and the grain are laid on what the lens blurred, as they would be on a photograph.
+ *
+ * The first takes the frame to half its size and each half-size pixel's circle of confusion with it, in alpha: the
+ * circle of the nearest of four of the frame's pixels, so a thing in front keeps its own circle at its edge, and the
+ * mean of those of the four whose circles are within a half-size pixel of it.
+ */
+/**
+ * The scene's depth as the focus reads it, at binding 1: at one sample a pixel the frame's own; at several the
+ * multisampled depth the scene pass drew, and the nearest of a pixel's samples, as `depthResolveSource` takes, so a
+ * pixel that is part sharp thing and part blurred background is the sharp thing's and keeps the edge its samples drew.
+ */
+function focusDepthRead(samples: number): string {
+  if (samples <= 1) return `
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+fn depthAt(at: vec2i) -> f32 { return textureLoad(depthTex, at, 0); }
+fn depthSpan(at: vec2i) -> vec2f { let z = textureLoad(depthTex, at, 0); return vec2f(z, z); }
+`;
+  return `
+@group(0) @binding(1) var depthTex: texture_depth_multisampled_2d;
+fn depthAt(at: vec2i) -> f32 {
+  var nearest = textureLoad(depthTex, at, 0);
+  for (var s = 1; s < ${samples}; s++) { nearest = min(nearest, textureLoad(depthTex, at, s)); }
+  return nearest;
+}
+fn depthSpan(at: vec2i) -> vec2f {
+  var span = vec2f(textureLoad(depthTex, at, 0));
+  for (var s = 1; s < ${samples}; s++) {
+    let z = textureLoad(depthTex, at, s);
+    span = vec2f(min(span.x, z), max(span.y, z));
+  }
+  return span;
+}
+`;
+}
+
+export const focusDownSource = (samples: number) => POST_VERT + FINITE_WGSL + focusDepthRead(samples) + `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<uniform> focus: Focus;
+` + FOCUS_WGSL + `
+@fragment fn fsMain(in: VsOut) -> @location(0) vec4f {
+  let at = vec2i(in.pos.xy) * 2;
+  let last = vec2i(textureDimensions(depthTex)) - 1;
+  // each pixel's circle at its nearest sample and at its furthest, which at one sample are the same
+  var furthest: array<f32, 4>;
+  var nearest = 1e30;
+  for (var k = 0; k < 4; k++) {
+    let span = depthSpan(min(at + vec2i(k & 1, k >> 1), last));
+    nearest = min(nearest, coc(focusDepth(span.x)));
+    furthest[k] = coc(focusDepth(span.y));
+  }
+  // the colour of those of the four wholly about as near as the nearest: a half-size pixel across a near thing's edge
+  // is the near thing's, and not part what is behind it, which the near thing's blur would carry in as a lighter band;
+  // at four samples a pixel the edge's own pixels are part each, and are left out too. With none of the four wholly
+  // near, the half-size pixel is what is behind: the nearest circle of their furthest samples, and all four's colour.
+  var c = vec3f(0.0);
+  var all = vec3f(0.0);
+  var n = 0.0;
+  var behind = 1e30;
+  for (var k = 0; k < 4; k++) {
+    let colour = finite(textureLoad(src, min(at + vec2i(k & 1, k >> 1), last), 0).rgb);
+    all += colour;
+    behind = min(behind, furthest[k]);
+    if (furthest[k] <= nearest + 1.0) {
+      c += colour;
+      n += 1.0;
+    }
+  }
+  if (n == 0.0) { return vec4f(all * 0.25, behind); }
+  return vec4f(c / n, nearest);
+}
+`;
+export const FOCUS_DOWN_WGSL = focusDownSource(1);
+
+/**
+ * How far something blurred in front reaches, for the gather to know where to look for it: the most any near pixel's
+ * circle is, over every half-size pixel within the largest circle, at a quarter of the frame's size. Two passes, across
+ * and then down, so a square of the largest circle is a row and a column of reads and not their product.
+ */
+export const FOCUS_REACH_ACROSS_WGSL = POST_VERT + `
+@group(0) @binding(0) var half: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> focus: Focus;
+` + FOCUS_WGSL + `
+@fragment fn fsMain(in: VsOut) -> @location(0) vec4f {
+  let q = vec2i(in.pos.xy);
+  let r = i32(ceil(focus.radius));
+  let last = vec2i(textureDimensions(half)) - 1;
+  var m = 0.0;
+  for (var x = 2 * q.x - r; x <= 2 * q.x + 1 + r; x++) {
+    m = max(m, -textureLoad(half, vec2i(clamp(x, 0, last.x), min(q.y, last.y)), 0).a);
+  }
+  return vec4f(m, 0.0, 0.0, 1.0);
+}
+`;
+export const FOCUS_REACH_DOWN_WGSL = POST_VERT + `
+@group(0) @binding(0) var across: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> focus: Focus;
+` + FOCUS_WGSL + `
+@fragment fn fsMain(in: VsOut) -> @location(0) vec4f {
+  let q = vec2i(in.pos.xy);
+  let r = i32(ceil(focus.radius));
+  let last = vec2i(textureDimensions(across)) - 1;
+  var m = 0.0;
+  for (var y = 2 * q.y - r; y <= 2 * q.y + 1 + r; y++) {
+    m = max(m, textureLoad(across, vec2i(min(q.x, last.x), clamp(y, 0, last.y)), 0).r);
+  }
+  return vec4f(m, 0.0, 0.0, 1.0);
+}
+`;
+
+/**
+ * The second gathers at half size, as a lens scatters, into two layers. Each tap counts where its own circle reaches
+ * this pixel.
+ *
+ * The first layer is each pixel blurred by its own circle among what it can see. A pixel behind the focus takes what
+ * is behind it within its own circle, and what is in front of it but not nearer than the focus by its own circle, so a
+ * sharp thing does not bleed into a blurred background; a pixel nearer than the focus takes only what is about as near
+ * as itself, never what is behind it, which drew a lighter band inside a near thing's edge.
+ *
+ * The second is what is nearer than the focus spread over everything, as through a lens a blurred thing in front
+ * spreads over what is behind it, sharp or not. It looks over the reach the passes above found, takes each near tap
+ * that reaches this pixel, and says how much of the pixel it covers: the share of taps that reach it against the share
+ * a near thing as blurred would fill, so the share is a half at a near thing's edge and falls smoothly to nothing a
+ * circle out, whatever the reach. Its alpha eases from nothing there to whole a little under the half, so the near
+ * thing is opaque to its edge (what is behind it there is not in the frame to be shown) and its blur is spread over
+ * what is behind it. It is written with its colour multiplied by its alpha, for the blend's
+ * bilinear read to be fair across its edge.
+ */
+export const FOCUS_GATHER_WGSL = POST_VERT + `
+@group(0) @binding(0) var half: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> focus: Focus;
+@group(0) @binding(3) var reach: texture_2d<f32>;
+` + FOCUS_WGSL + `
+// a tap is a whole half-size pixel, never two read together, which would make a circle and a colour that are neither's
+fn tap(p: vec2f, last: vec2i) -> vec4f {
+  return textureLoad(half, clamp(vec2i(floor(p)), vec2i(0), last), 0);
+}
+// the share of a near thing's circle covering a pixel at which the near layer is opaque: a little under the half it
+// covers at its edge, so the layer is whole up to the edge and eases out to nothing a circle beyond it
+const NEAR_OPAQUE: f32 = 0.35;
+struct Layers { @location(0) far: vec4f, @location(1) near: vec4f };
+@fragment fn fsMain(in: VsOut) -> Layers {
+  let last = vec2i(textureDimensions(half)) - 1;
+  let centre = textureLoad(half, vec2i(in.pos.xy), 0);
+  let r0 = centre.a;
+  let own = abs(r0);
+  var sum = centre.rgb;
+  var weight = 1.0;
+  // a circle under half a half-size pixel is the pixel itself, and its taps would all read it
+  if (own >= 0.5) {
+    for (var i = 0; i < FOCUS_TAPS; i++) {
+      let o = OWN_TAPS[i] * own;
+      let s = tap(in.pos.xy + o, last);
+      var size = 0.0;
+      if (r0 < 0.0) {
+        if (s.a <= 0.5 * r0) { size = -s.a; }
+      } else if (s.a > r0) {
+        size = own;
+      } else {
+        size = max(s.a, 0.0);
+      }
+      let w = clamp(size - length(o) + 1.0, 0.0, 1.0);
+      sum += s.rgb * w;
+      weight += w;
+    }
+  }
+  var out: Layers;
+  // the circle goes out with the first layer, for the blend to weigh its four half-size pixels by
+  out.far = vec4f(sum / weight, r0);
+  out.near = vec4f(0.0);
+  let far = textureSampleLevel(reach, samp, in.uv, 0.0).r;
+  if (far >= 1.0) {
+    var nsum = vec3f(0.0);
+    var nw = 0.0;
+    var nr = 0.0;
+    for (var i = 0; i < FOCUS_TAPS; i++) {
+      let o = OWN_TAPS[i] * far;
+      let s = tap(in.pos.xy + o, last);
+      let n = -s.a;
+      if (n >= 1.0) {
+        let w = clamp(n - length(o) + 1.0, 0.0, 1.0);
+        nsum += s.rgb * w;
+        nw += w;
+        nr += n * w;
+      }
+    }
+    if (nw > 0.0) {
+      let n = nr / nw;
+      let filled = f32(FOCUS_TAPS) * min(pow((n + 0.5) / far, 2.0), 1.0);
+      let a = smoothstep(0.0, NEAR_OPAQUE, nw / max(filled, 1.0));
+      out.near = vec4f(nsum / nw * a, a);
+    }
+  }
+  return out;
+}
+`;
+
+/**
+ * The third lays the two layers over the sharp frame at full size: the first by each pixel's own circle from its own
+ * depth, so the edge of a sharp thing stays as sharp as the frame drew it, and the near layer over all of it by its
+ * alpha. The four half-size pixels of the first layer round a pixel are weighted by how near their circles are to its
+ * own as well as by how near they are, so a blurred background beside a sharp thing is not darkened by the half-size
+ * pixels the sharp thing covers; the near layer is read bilinear, since it is meant to spread.
+ */
+export const focusBlendSource = (samples: number) => POST_VERT + FINITE_WGSL + focusDepthRead(samples) + `
+@group(0) @binding(0) var blurred: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<uniform> focus: Focus;
+@group(0) @binding(4) var nearTex: texture_2d<f32>;
+` + FOCUS_WGSL + `
+@fragment fn fsMain(in: VsOut) -> @location(0) vec4f {
+  let c = coc(focusDepth(depthAt(vec2i(in.pos.xy))));
+  let own = smoothstep(0.25, 1.0, abs(c));
+  let h = in.pos.xy * 0.5 - 0.5;
+  let base = floor(h);
+  let f = h - base;
+  let last = vec2i(textureDimensions(blurred)) - 1;
+  var sum = vec3f(0.0);
+  var weight = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let o = vec2i(k & 1, k >> 1);
+    let at = clamp(vec2i(base) + o, vec2i(0), last);
+    let near = select(1.0 - f, f, vec2<bool>(o == vec2i(1)));
+    let b = textureLoad(blurred, at, 0);
+    let w = near.x * near.y / (0.1 + abs(b.a - c));
+    sum += b.rgb * w;
+    weight += w;
+  }
+  let far = sum / max(weight, 1e-6);
+  let near = textureSample(nearTex, samp, in.uv);
+  // the frame is kept by (1 - own)(1 - near), the first layer laid on by own under the near, the near on top
+  let a = 1.0 - (1.0 - own) * (1.0 - near.a);
+  return vec4f(finite((far * own * (1.0 - near.a) + near.rgb) / max(a, 1e-4)), a);
+}
+`;
+export const FOCUS_BLEND_WGSL = focusBlendSource(1);
+

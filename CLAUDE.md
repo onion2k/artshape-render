@@ -353,6 +353,26 @@ What to copy the shape of:
   bytes, a flat frame between two steps dithered to its mean within a tenth of a step and no further than a step out, the
   same bytes a frame on, and the rung off.
 
+- **A pass over the frame from its depth, off to the pixel:** the focus (`focus.ts`, `Post.focus`, v0.47.0), a lens's
+  depth of field for Snappy's viewfinder. `focus.ts` holds the record (`distance`, `band`, `strength`), `focusAsked`,
+  the thin lens's signed circle (`circleOfConfusion`: `|d - D| / d` past half the band, times the strength, held at
+  `FOCUS_REACH` of the frame's height), the Vogel taps and `packFocus`, with `FOCUS_WGSL` built from the same constants;
+  `shaders.ts` the passes: `focusDownSource` (half size, the nearest circle of four pixels and the colour of those wholly
+  as near, so a near thing's edge carries none of what is behind it), the near field's reach at a quarter size
+  (`FOCUS_REACH_ACROSS_WGSL`, `FOCUS_REACH_DOWN_WGSL`, a max filter of the largest circle, across then down), the gather
+  into two layers (`FOCUS_GATHER_WGSL`: each pixel's own blur among what it can see, and the near field spread over
+  everything with an alpha from the share of a near circle covering it, whole at its edge and easing out a circle
+  beyond) and `focusBlendSource`, the multisampled builds reading the nearest or the span of the samples. Drawn after
+  the fog and the particles drawn after it, before the bloom; it reads the depth the fog's march does. Seven pipelines
+  compiled when a post first asks (`askFocus`, `prepare()` waits), its targets made on resize; nothing asked, no
+  strength or the `post` rung off, no pass. `focus.test.ts` holds the sums, taps and packing; `focus.gpu.test.ts` the
+  board in focus sharp and the others blurred on both sides, a near board filling the frame with a soft edge spread
+  outward and no lighter band inside it (Snappy's review found both), the band, the strength, nought and the rung to the
+  pixel, four samples, the fog, keep, sizes, dispose and the pipeline count; `focusgolden.gpu.test.ts` a game asking
+  for none (and one at no strength) to v0.46.0's hashes (`focus-golden.json`, written on the old code with
+  `VITE_GOLDEN=1`, the scene in `focusscene.ts`). `perf:gpu` has `standard focus` and `standard focus msaa`, and holds
+  the focus to 0.5 ms over `standard` on the reference adapter.
+
 ## The test API
 
 A library's test API is its own constructors, run headless:

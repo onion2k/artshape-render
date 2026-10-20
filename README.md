@@ -547,6 +547,19 @@ What the measurements settled, so nobody has to re-argue it:
   against the scene's depth, with four samples a pixel too. With no fog, or its
   rung off, nothing changes. The builds are compiled when first asked for;
   `prepare` waits for them.
+- **A lens's depth of field, from 0.47.0, when a game asks.** `post.focus = { distance, band, strength }` blurs what is
+  nearer or further than `distance` (a view depth, in world units) by a thin lens's circle of confusion, `|d - D| / d`
+  times `strength`, held at the largest blur (2.5% of the frame's height): `band` is a depth around the plane all in
+  focus, and a strength of one blurs the far distance, and anything at half the focus distance, as much as it goes.
+  Drawn after the fog and before the bloom and the tone, in two layers at half size: each pixel blurred by its own
+  circle among what it can see (so a sharp thing does not bleed into a blurred one behind it, nor a blurred background
+  over a sharp thing in front), and what is nearer than the focus spread over everything, found by a max filter of
+  the near circles at a quarter size, opaque to a near thing's edge and easing out a circle beyond it, as a blurred leaf
+  in front of a lens spreads over the view. It reads the depth the fog does, the nearest of four samples at four. Left
+  out or at no strength nothing is compiled and the frame is the pixels it was; the `post` rung turns it off.
+  `circleOfConfusion`, `packFocus` and the taps are in `focus.ts`. It costs the standard
+  scene 0.20 ms at 1280x800 on an M4 Pro, 0.25 ms at four samples (`standard focus` and `standard focus msaa` in
+  `perf:gpu`).
 
 **A world unit is the game's to choose.** `new GameRenderer(gpu, lights,
 effects, particles, mmPerUnit)` says how many millimetres one of them is, and

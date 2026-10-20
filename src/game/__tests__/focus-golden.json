@@ -1,0 +1,9 @@
+{
+  "apple/metal-3": {
+    "plain": "e564f70e",
+    "msaa": "60c3fc02",
+    "fxaa": "d834b5de",
+    "keep": "e564f70e",
+    "fogless": "584dd2af"
+  }
+}

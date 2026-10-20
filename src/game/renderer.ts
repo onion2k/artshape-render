@@ -32,8 +32,10 @@ import { Particles, type Emit } from './particles';
 import { WASH_EPSILON_MM, type Wash } from './wash';
 import {
   BLUR_WGSL, BRIGHT_WGSL, COMPOSITE_WGSL, DEPTH_CUT_WGSL, DEPTH_WGSL, EFFECT_WGSL, FOG_BLEND_WGSL, FOG_MSAA_WGSL, FOG_WGSL, FXAA_WGSL, SPOT_SHADOWS, clearSource, depthResolveSource, sceneSource,
+  FOCUS_BLEND_WGSL, FOCUS_DOWN_WGSL, FOCUS_GATHER_WGSL, FOCUS_REACH_ACROSS_WGSL, FOCUS_REACH_DOWN_WGSL, focusBlendSource, focusDownSource,
   type SceneVariant,
 } from './shaders';
+import { FOCUS_FLOATS, focusAsked, packFocus, type Focus } from './focus';
 import { CONE_FLOATS, FOG_FLOATS, NO_FOG, fogUniform, noFog, type Fog } from './fog';
 import { ContactOcclusion } from '../render/ao';
 import { STILL, checkField, type GrassField, type GrassOptions, type Wind } from './grass';
@@ -640,9 +642,21 @@ export interface Post {
    * is the pixels it was. It is the screen's rounding and not an effect, so the post rung does not turn it off.
    */
   dither?: number;
+  /**
+   * A lens's depth of field (see focus.ts): what is nearer or further than `distance` blurred by how far off it it
+   * lies, by a thin lens's circle of confusion, with `band` of depth around it all sharp and `strength` how hard the
+   * rest blurs. Laid on the frame after the fog and before the bloom and the tone, as a lens would. Left out, or a
+   * strength of nought, no pass runs and nothing is compiled, and the frame is the pixels it was. The first frame
+   * that asks compiles its seven pipelines, which `prepare()` waits for; until they are in the frame is drawn sharp. The
+   * post rung turns it off.
+   */
+  focus?: Focus;
 }
 
 export const DEFAULT_POST: Post = { bloom: 0.35, threshold: 1.0, knee: 0.5, vignette: 0.3, grain: 0.03 };
+
+/** The focus's near reach, one number a pixel at a quarter of the frame. */
+const FOCUS_REACH_FORMAT: GPUTextureFormat = 'r16float';
 
 export const FULL_ECONOMY: GameEconomy = { cullLights: true, points: true, effects: 1, particles: true, post: true, fog: true, occlusion: true };
 
@@ -862,6 +876,39 @@ export class GameRenderer {
   private blurBindA: GPUBindGroup | null = null;
   private blurBindB: GPUBindGroup | null = null;
   private postTime = 0;
+  /**
+   * The focus's passes, made the first time a post asks for a focus: the frame and its circles to half size (with
+   * the scene's depth at one sample and at four), the gather, and the blend back over the frame (at one and at four),
+   * and their targets at half the frame's size, made again on a resize.
+   */
+  private focusBuild: Promise<void> | null = null;
+  private focusDownLayout: GPUBindGroupLayout | null = null;
+  private focusDownMsaaLayout: GPUBindGroupLayout | null = null;
+  private focusBlendLayout: GPUBindGroupLayout | null = null;
+  private focusBlendMsaaLayout: GPUBindGroupLayout | null = null;
+  private focusGatherLayout: GPUBindGroupLayout | null = null;
+  private focusReachLayout: GPUBindGroupLayout | null = null;
+  private focusReachAcross: GPURenderPipeline | null = null;
+  private focusReachDown: GPURenderPipeline | null = null;
+  private focusNear: GPUTexture | null = null;
+  private focusAcross: GPUTexture | null = null;
+  private focusReach: GPUTexture | null = null;
+  private focusReachAcrossBind: GPUBindGroup | null = null;
+  private focusReachDownBind: GPUBindGroup | null = null;
+  private focusDown: GPURenderPipeline | null = null;
+  private focusDownMsaa: GPURenderPipeline | null = null;
+  private focusGather: GPURenderPipeline | null = null;
+  private focusBlend: GPURenderPipeline | null = null;
+  private focusBlendMsaa: GPURenderPipeline | null = null;
+  private focusBuffer: GPUBuffer | null = null;
+  private readonly focusData = new Float32Array(FOCUS_FLOATS);
+  private focusA: GPUTexture | null = null;
+  private focusB: GPUTexture | null = null;
+  private focusDownBind: GPUBindGroup | null = null;
+  private focusDownMsaaBind: GPUBindGroup | null = null;
+  private focusGatherBind: GPUBindGroup | null = null;
+  private focusBlendBind: GPUBindGroup | null = null;
+  private focusBlendMsaaBind: GPUBindGroup | null = null;
   post: Post = { ...DEFAULT_POST };
   /**
    * The volume the frame is seen through. Density at nothing is no fog and
@@ -1408,6 +1455,123 @@ export class GameRenderer {
     this.askMirror();
     await Promise.all(this.mirrorBuilds);
     this.mirrorBuilds.length = 0;
+    this.askFocus();
+    await this.focusBuild;
+  }
+
+  /**
+   * Starts the focus's builds, once, the first time a post asks for a focus: its seven pipelines, its uniform, and its
+   * targets once they are in. A game that never asks makes none of it.
+   */
+  private askFocus() {
+    if (this.focusBuild || !focusAsked(this.post.focus)) return;
+    const { device } = this.ctx;
+    const F = GPUShaderStage.FRAGMENT;
+    // the blend reads the near layer too, at 4
+    const depthLayout = (label: string, multisampled: boolean, near: boolean) => device.createBindGroupLayout({
+      label,
+      entries: [
+        { binding: 0, visibility: F, texture: {} },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', multisampled } },
+        { binding: 2, visibility: F, sampler: {} },
+        { binding: 3, visibility: F, buffer: { type: 'uniform' } },
+        ...(near ? [{ binding: 4, visibility: F, texture: {} }] : []),
+      ],
+    });
+    this.focusDownLayout = depthLayout('game focus down', false, false);
+    this.focusDownMsaaLayout = depthLayout('game focus down x4', true, false);
+    this.focusBlendLayout = depthLayout('game focus blend', false, true);
+    this.focusBlendMsaaLayout = depthLayout('game focus blend x4', true, true);
+    this.focusGatherLayout = device.createBindGroupLayout({
+      label: 'game focus gather',
+      entries: [
+        { binding: 0, visibility: F, texture: {} },
+        { binding: 1, visibility: F, sampler: {} },
+        { binding: 2, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 3, visibility: F, texture: {} },
+      ],
+    });
+    this.focusReachLayout = device.createBindGroupLayout({
+      label: 'game focus reach',
+      entries: [
+        { binding: 0, visibility: F, texture: {} },
+        { binding: 1, visibility: F, buffer: { type: 'uniform' } },
+      ],
+    });
+    this.focusBuffer = device.createBuffer({ label: 'game focus', size: FOCUS_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    // the blurred frame laid over the sharp one by its alpha, the frame's own alpha kept
+    const over: GPUBlendState = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+    };
+    const build = (label: string, code: string, layout: GPUBindGroupLayout, blend?: GPUBlendState, targets = 1, format: GPUTextureFormat = HDR) => {
+      const module = shader(device, code, label);
+      return device.createRenderPipelineAsync({
+        label,
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        vertex: { module, entryPoint: 'vsMain' },
+        fragment: { module, entryPoint: 'fsMain', targets: Array.from({ length: targets }, () => ({ format, ...(blend ? { blend } : {}) })) },
+        primitive: { topology: 'triangle-list' },
+      });
+    };
+    this.focusBuild = Promise.all([
+      build('game focus down', FOCUS_DOWN_WGSL, this.focusDownLayout).then((p) => { this.focusDown = p; }),
+      build('game focus down x4', focusDownSource(SAMPLES), this.focusDownMsaaLayout).then((p) => { this.focusDownMsaa = p; }),
+      build('game focus reach across', FOCUS_REACH_ACROSS_WGSL, this.focusReachLayout, undefined, 1, FOCUS_REACH_FORMAT).then((p) => { this.focusReachAcross = p; }),
+      build('game focus reach down', FOCUS_REACH_DOWN_WGSL, this.focusReachLayout, undefined, 1, FOCUS_REACH_FORMAT).then((p) => { this.focusReachDown = p; }),
+      // two layers: each pixel's own blur, and the near field spread over everything
+      build('game focus gather', FOCUS_GATHER_WGSL, this.focusGatherLayout, undefined, 2).then((p) => { this.focusGather = p; }),
+      build('game focus blend', FOCUS_BLEND_WGSL, this.focusBlendLayout, over).then((p) => { this.focusBlend = p; }),
+      build('game focus blend x4', focusBlendSource(SAMPLES), this.focusBlendMsaaLayout, over).then((p) => { this.focusBlendMsaa = p; }),
+    ]).then(() => { this.makeFocusTargets(); });
+  }
+
+  /**
+   * The focus's half-size pair and its bind groups over the frame's colour and depth: made once its builds are in, and
+   * again when the frame is resized or its four-sample depth is made again.
+   */
+  private makeFocusTargets() {
+    if (!this.focusGather || !this.focusDownLayout || !this.focusDownMsaaLayout || !this.focusBlendLayout || !this.focusBlendMsaaLayout || !this.focusGatherLayout || !this.focusReachLayout || !this.focusBuffer || !this.width || !this.colour || !this.depth) return;
+    const { device } = this.ctx;
+    for (const t of [this.focusA, this.focusB, this.focusNear, this.focusAcross, this.focusReach]) t?.destroy();
+    const hw = Math.max(1, Math.ceil(this.width / 2)), hh = Math.max(1, Math.ceil(this.height / 2));
+    const qw = Math.max(1, Math.ceil(hw / 2)), qh = Math.max(1, Math.ceil(hh / 2));
+    const size = [hw, hh];
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    this.focusA = device.createTexture({ label: 'focus a', size, format: HDR, usage });
+    this.focusB = device.createTexture({ label: 'focus b', size, format: HDR, usage });
+    this.focusNear = device.createTexture({ label: 'focus near', size, format: HDR, usage });
+    this.focusAcross = device.createTexture({ label: 'focus reach across', size: [qw, hh], format: FOCUS_REACH_FORMAT, usage });
+    this.focusReach = device.createTexture({ label: 'focus reach', size: [qw, qh], format: FOCUS_REACH_FORMAT, usage });
+    const reach = (label: string, from: GPUTexture) => device.createBindGroup({
+      label, layout: this.focusReachLayout!,
+      entries: [{ binding: 0, resource: from.createView() }, { binding: 1, resource: { buffer: this.focusBuffer! } }],
+    });
+    this.focusReachAcrossBind = reach('game focus reach across', this.focusA);
+    this.focusReachDownBind = reach('game focus reach down', this.focusAcross);
+    const four = (label: string, layout: GPUBindGroupLayout, tex: GPUTexture, depth: GPUTexture, near?: GPUTexture) => device.createBindGroup({
+      label, layout,
+      entries: [
+        { binding: 0, resource: tex.createView() },
+        { binding: 1, resource: depth.createView() },
+        { binding: 2, resource: this.postSampler },
+        { binding: 3, resource: { buffer: this.focusBuffer! } },
+        ...(near ? [{ binding: 4, resource: near.createView() }] : []),
+      ],
+    });
+    this.focusDownBind = four('game focus down', this.focusDownLayout, this.colour, this.depth);
+    this.focusBlendBind = four('game focus blend', this.focusBlendLayout, this.focusB, this.depth, this.focusNear);
+    this.focusDownMsaaBind = this.msaaDepth ? four('game focus down x4', this.focusDownMsaaLayout, this.colour, this.msaaDepth) : null;
+    this.focusBlendMsaaBind = this.msaaDepth ? four('game focus blend x4', this.focusBlendMsaaLayout, this.focusB, this.msaaDepth, this.focusNear) : null;
+    this.focusGatherBind = device.createBindGroup({
+      label: 'game focus gather', layout: this.focusGatherLayout,
+      entries: [
+        { binding: 0, resource: this.focusA.createView() },
+        { binding: 1, resource: this.postSampler },
+        { binding: 2, resource: { buffer: this.focusBuffer } },
+        { binding: 3, resource: this.focusReach.createView() },
+      ],
+    });
   }
 
   /**
@@ -1927,6 +2091,7 @@ export class GameRenderer {
     this.makeResolveBind();
     this.keptStaleMsaa = true;
     this.makeClearTargets();
+    this.makeFocusTargets();
   }
 
   /** The kept static half at four samples a pixel: made the first time `keep` is drawn with them, since a game that never keeps never needs it. */
@@ -2572,6 +2737,7 @@ export class GameRenderer {
     this.makeMsaaTargets();
     this.makeFxaaTargets();
     this.makeClearTargets();
+    this.makeFocusTargets();
   }
 
   private writeFrame() {
@@ -2804,6 +2970,7 @@ export class GameRenderer {
     this.askAntialias();
     this.askOwnFog();
     this.askSky();
+    this.askFocus();
     const aa = this.antialiasing;
     const samples = aa === 'msaa' ? SAMPLES : 1;
     const multisampled = samples > 1;
@@ -3035,10 +3202,38 @@ export class GameRenderer {
       over.end();
     }
 
+    const doPost = this.economy.post !== false;
+    // The focus, over the finished scene and before the post chain, so the bloom and the tone are laid on what the
+    // lens blurred. It reads the depth the fog's march does: the four samples' where the scene was drawn into them and
+    // there is no clear water, whose pass leaves the whole scene's depth in the frame's own.
+    const focus = this.post.focus;
+    const focusMsaa = multisampled && !clear;
+    if (doPost && focusAsked(focus) && this.focusA && this.focusB && this.focusNear && this.focusAcross && this.focusReach && this.focusGatherBind && (focusMsaa ? this.focusDownMsaaBind : this.focusDownBind)) {
+      const { camera } = this;
+      packFocus(this.focusData, focus, camera.near, camera.far, this.width, this.height);
+      device.queue.writeBuffer(this.focusBuffer!, 0, this.focusData);
+      const steps: [GPURenderPipeline, GPUBindGroup, GPUTextureView[], boolean, string][] = [
+        [focusMsaa ? this.focusDownMsaa! : this.focusDown!, focusMsaa ? this.focusDownMsaaBind! : this.focusDownBind!, [this.focusA.createView()], true, 'game focus down'],
+        [this.focusReachAcross!, this.focusReachAcrossBind!, [this.focusAcross.createView()], true, 'game focus reach across'],
+        [this.focusReachDown!, this.focusReachDownBind!, [this.focusReach.createView()], true, 'game focus reach down'],
+        [this.focusGather!, this.focusGatherBind, [this.focusB.createView(), this.focusNear.createView()], true, 'game focus gather'],
+        [focusMsaa ? this.focusBlendMsaa! : this.focusBlend!, focusMsaa ? this.focusBlendMsaaBind! : this.focusBlendBind!, [colourView], false, 'game focus blend'],
+      ];
+      for (const [pipeline, bind, views, clears, label] of steps) {
+        const rp = encoder.beginRenderPass({
+          label,
+          colorAttachments: views.map((view) => ({ view, loadOp: clears ? 'clear' as const : 'load' as const, storeOp: 'store' as const, clearValue: { r: 0, g: 0, b: 0, a: 0 } })),
+        });
+        rp.setPipeline(pipeline);
+        rp.setBindGroup(0, bind);
+        rp.draw(3);
+        rp.end();
+      }
+    }
+
     // The post chain. With the rung off, or bloom at nothing, the bloom
     // passes are skipped and the composite is told to add none of it; the
     // vignette and the grain are likewise nothing when the rung is off.
-    const doPost = this.economy.post !== false;
     const bloomOn = doPost && this.post.bloom > 0 && this.bright && this.blur && this.bloomA && this.bloomB;
     this.postTime += dt;
     const pd = this.postData;
@@ -3173,5 +3368,7 @@ export class GameRenderer {
     this.mirrorFrameBuffer?.destroy();
     this.noMirror?.destroy();
     this.noMirrorDepth?.destroy();
+    for (const t of [this.focusA, this.focusB, this.focusNear, this.focusAcross, this.focusReach]) t?.destroy();
+    this.focusBuffer?.destroy();
   }
 }

@@ -38,6 +38,8 @@ const UPDATE = !!import.meta.env.VITE_PERF_UPDATE;
 const GRASS_BUDGET_MS = 2.0;
 /** What the water mirroring the scene may add to the standard clear water's frame, on the reference adapter: the plan's budget for it. */
 const MIRROR_BUDGET_MS = 0.3;
+/** What the focus may add to the standard scene's frame, on the reference adapter: the budget Snappy's photo mode asked it to fit. */
+const FOCUS_BUDGET_MS = 0.5;
 const REFERENCE = 'apple/metal-3';
 /**
  * Frames drawn before the first scene is timed. A GPU that has sat idle
@@ -263,6 +265,16 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     r.look = { ...plain, ...TOON_LIGHT };
     measured['standard toon light'] = await time();
     r.look = plain;
+    // the focus over the standard scene, at the home view's distance, with the boxes before and behind it blurred: its
+    // five passes at one sample a pixel and at four, where it reads the multisampled depth
+    const post = r.post;
+    r.post = { ...post, focus: { distance: 62, band: 10, strength: 1 } };
+    await r.prepare();
+    measured['standard focus'] = await time();
+    r.look = { ...plain, antialias: 'msaa' };
+    measured['standard focus msaa'] = await time();
+    r.look = plain;
+    r.post = post;
     // the flow kinds over the standard scene: three strips, a ripple, a crust and a drift, thirty units by eight on the ground between the boxes, through the flowing builds
     const strips: GameGroup[] = [[FLOW_RIPPLE, -12, [0.01, 0.12, 0.2]], [FLOW_CRUST, 0, [1, 0.25, 0.02]], [FLOW_DRIFT, 12, [1, 1, 1]]].map(([kind, y, second]) => {
       const patterns = packFlow(new Float32Array(8), 0, { kind: kind as number, scale: 1, speed: 3, glow: kind === FLOW_CRUST ? 2 : 0, second: second as [number, number, number] });
@@ -473,6 +485,7 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     measured['standard fire msaa'] = await timeFire();
     r.look = plain;
     console.log(`blades drawn at the home view: ${home.near} near, ${home.far} far`);
+    console.log(`the focus's cost over the standard scene: ${(measured['standard focus'] - measured.standard).toFixed(3)} ms, at four samples ${(measured['standard focus msaa'] - measured['standard msaa']).toFixed(3)} ms`);
 
     const file = await server.commands.readFile(BASELINE).catch(() => '');
     const key = gpu.adapter.key;
@@ -487,5 +500,6 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     expect(verdicts.filter((v) => !v.ok).map((v) => `${v.scene}: ${v.why}`)).toEqual([]);
     if (key === REFERENCE) expect(measured.golf - measured.standard, 'the golf field over the standard scene, in ms').toBeLessThanOrEqual(GRASS_BUDGET_MS);
     if (key === REFERENCE) expect(measured['standard clear mirror'] - measured['standard clear'], 'the water mirroring the scene over the standard clear water, in ms').toBeLessThanOrEqual(MIRROR_BUDGET_MS);
+    if (key === REFERENCE) expect(measured['standard focus'] - measured.standard, 'the focus over the standard scene, in ms').toBeLessThanOrEqual(FOCUS_BUDGET_MS);
   }, 180_000);
 });
