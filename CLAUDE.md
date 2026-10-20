@@ -72,6 +72,7 @@ each pins today:
 | bearing | v0.22.1 | game |
 | ooerfish | v0.34.0 | game |
 | ooergolf | v0.45.0 | game |
+| snappy | v0.46.0 | game, with grass |
 | chopdrop | v0.24.0 | game |
 | pushminer | v0.16.1 | game |
 | coinpush, artshape-game-template | v0.16.0 | game |
