@@ -604,6 +604,12 @@ export interface GameEconomy extends SceneVariant {
   /** Whether the grass bends in the wind. Off, it stands at its lean at rest, and a press still shows. Left out, on. */
   wind?: boolean;
   /**
+   * Whether the grass's presses show. Off, it stands as though nothing had pressed it, and the presses are kept, to
+   * show again on the next frame with it on: for a still of another moment, whose trample is not the one the grid
+   * holds now. Left out, on.
+   */
+  trample?: boolean;
+  /**
    * The most antialiasing the frame may spend (see `Look.antialias`):
    * 'msaa' whatever the look asks, 'fxaa' the cheaper pass in place of four
    * samples a pixel, 'none' neither. It never gives more than the look asks.
@@ -1117,6 +1123,18 @@ export class GameRenderer {
   time = 0;
   /** The wind the grass bends in, which the game drives. Still until it is set. */
   wind: Wind = { ...STILL };
+
+  /**
+   * The clock the grain and the dither roll on, in seconds: each frame runs it on by its `dt`. A game may set it, so a
+   * still drawn at one moment (a photograph's page, a replay's frame) has the same grain whenever it is drawn, and set
+   * it back after. A clock that is not a number starts again from nought.
+   */
+  get postClock(): number {
+    return this.postTime;
+  }
+  set postClock(t: number) {
+    this.postTime = Number.isFinite(t) ? t : 0;
+  }
 
   /**
    * How many millimetres one world unit is. The world itself — meshes,
@@ -2979,7 +2997,7 @@ export class GameRenderer {
     // The grass grown first: the sun's map may want its blades, and the scene pass does.
     const density = Math.max(0, Math.min(1, this.economy.grass ?? 1));
     const wind = this.economy.wind === false ? STILL : this.wind;
-    this.grassGrown = !!this.grass?.live && this.grass.grow(encoder, this.camera, this.height, density, wind, this.time);
+    this.grassGrown = !!this.grass?.live && this.grass.grow(encoder, this.camera, this.height, density, wind, this.time, this.economy.trample !== false);
     // Four samples a pixel are drawn into their own colour and depth and
     // resolved into the frame's colour at the end of the scene pass, which
     // is what everything after it reads; the fog reads their depth.

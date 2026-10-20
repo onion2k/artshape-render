@@ -410,6 +410,16 @@ describe('what the pass is handed', () => {
     expect(out.length).toBe(60);
   });
 
+  it('says the trample is off for a frame that asks for it off, and keeps its grid, and on for one that does not say', () => {
+    const trample = { origin: [1, 2] as [number, number], cell: 0.5, cols: 7, rows: 9, recovery: 4 };
+    const frame = { eye: [0, 0, 0], planes: new Float32Array(24), pixel: 0, density: 1, wind: STILL, time: 0 };
+    const off = grassUniform(new Float32Array(GRASS_FLOATS), field(), { trample }, { ...frame, trample: false }, 1);
+    expect([...off.subarray(28, 34)]).toEqual([1, 2, 0.5, 0, 7, 9]);
+    const on = grassUniform(new Float32Array(GRASS_FLOATS), field(), { trample }, { ...frame, trample: true }, 1);
+    expect(on[31]).toBe(1);
+    expect(grassUniform(new Float32Array(GRASS_FLOATS), field(), { trample }, frame, 1)[31]).toBe(1);
+  });
+
   it('says there is no outside and no trample when there are none', () => {
     const out = grassUniform(new Float32Array(GRASS_FLOATS), field(), {}, { eye: [0, 0, 0], planes: new Float32Array(24), pixel: 0, density: 1, wind: STILL, time: 0 }, 1);
     expect(out[12]).toBe(-1);

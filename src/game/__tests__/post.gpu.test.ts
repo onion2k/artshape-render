@@ -172,6 +172,29 @@ describe('post-processing on the game renderer', () => {
     renderer.post = { ...DEFAULT_POST };
   });
 
+  it('rolls the grain on the clock it is set to, so a still drawn at one moment is the same whenever it is drawn', async () => {
+    flat(0.5);
+    renderer.post = { bloom: 0, threshold: 1, knee: 0.5, vignette: 0, grain: 0.1 };
+    renderer.postClock = 12.5;
+    expect(renderer.postClock).toBe(12.5);
+    renderer.frame(view(), 'redraw', 0);
+    const a = await read();
+    // the clock run on by frames between, as a game's would be, and then set to the moment again
+    for (let i = 0; i < 5; i++) renderer.frame(view(), 'redraw', 1 / 60);
+    expect(renderer.postClock).toBeCloseTo(12.5 + 5 / 60, 9);
+    let moved = 0;
+    const b = await read();
+    for (let y = 64; y < 128; y++) for (let x = 64; x < 128; x++) moved += Math.abs(lum(a, x, y) - lum(b, x, y));
+    expect(moved / (64 * 64), 'the grain moved on with it').toBeGreaterThan(3);
+    renderer.postClock = 12.5;
+    renderer.frame(view(), 'redraw', 0);
+    const again = await read();
+    expect([...again.px], 'the same moment again').toEqual([...a.px]);
+    renderer.postClock = NaN;
+    expect(renderer.postClock, 'a clock that is not a number starts again').toBe(0);
+    renderer.post = { ...DEFAULT_POST };
+  });
+
   /** The green channel of every pixel of a square patch: the background is grey, so one channel says it all. */
   const greens = (f: { px: Uint8Array; row: number }, x0: number, y0: number, n: number) => {
     const out: number[] = [];

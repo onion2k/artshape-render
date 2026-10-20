@@ -596,14 +596,14 @@ export class GrassPass {
    * the CPU, the uniform written, the counters set back, and the growth
    * dispatched into `encoder`. Whether there is anything to draw.
    */
-  grow(encoder: GPUCommandEncoder, camera: Camera, viewportHeight: number, density: number, wind: Wind, time: number): boolean {
+  grow(encoder: GPUCommandEncoder, camera: Camera, viewportHeight: number, density: number, wind: Wind, time: number, trample = true): boolean {
     const r = this.res;
     this.grown = false;
     if (!r || !this.compiled || density <= 0) return false;
     const { device } = this.ctx;
     frustumPlanes(camera.viewProjection, this.planes);
     const pixel = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, viewportHeight);
-    const far = grassUniform(this.uniformData, r.field, r.options, { eye: camera.position, planes: this.planes, pixel, density, wind, time }, r.capacity)[11];
+    const far = grassUniform(this.uniformData, r.field, r.options, { eye: camera.position, planes: this.planes, pixel, density, wind, time, trample }, r.capacity)[11];
     const n = visibleChunks(r.field, r.chunks, this.planes, camera.position, far, this.chunkData);
     device.queue.writeBuffer(r.uniform, 0, this.uniformData);
     this.countsReset[9] = n;

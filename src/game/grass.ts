@@ -537,6 +537,12 @@ export interface GrassFrame {
   density: number;
   wind: Wind;
   time: number;
+  /**
+   * Whether the trample's presses show this frame. Off, the grass stands as though nothing had pressed it, and the
+   * presses are kept for the next frame that has them: for a still of another moment (a photograph's page, a replay),
+   * whose presses are not the ones the grid holds now. Left out, on.
+   */
+  trample?: boolean;
 }
 
 /**
@@ -562,7 +568,7 @@ export function grassUniform(out: Float32Array, f: GrassField, options: GrassOpt
   out.set([l > 0 ? w.direction[0] / l : 1, l > 0 ? w.direction[1] / l : 0, w.strength, Math.max(w.gustSize, 1e-6)], 20);
   out.set([w.gustSpeed, frame.time, options.pressShade ?? 0.7, t?.recovery ?? 6], 24);
   if (t) {
-    out.set([t.origin[0], t.origin[1], t.cell, 1], 28);
+    out.set([t.origin[0], t.origin[1], t.cell, frame.trample === false ? 0 : 1], 28);
     out.set([t.cols, t.rows], 32);
   }
   out.set(frame.planes.subarray(0, 24), 36);

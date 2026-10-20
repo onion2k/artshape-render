@@ -547,6 +547,10 @@ What the measurements settled, so nobody has to re-argue it:
   against the scene's depth, with four samples a pixel too. With no fog, or its
   rung off, nothing changes. The builds are compiled when first asked for;
   `prepare` waits for them.
+- **A still of another moment, from 0.48.0.** `economy.trample = false` draws the grass as though nothing had pressed
+  it, for that frame, keeping the presses for the next; `postClock` is the clock the grain and the dither roll on, which
+  a game may set so a still drawn at one moment (a photograph's page) has the same grain whenever it is drawn, and set
+  back after.
 - **A lens's depth of field, from 0.47.0, when a game asks.** `post.focus = { distance, band, strength }` blurs what is
   nearer or further than `distance` (a view depth, in world units) by a thin lens's circle of confusion, `|d - D| / d`
   times `strength`, held at the largest blur (2.5% of the frame's height): `band` is a depth around the plane all in

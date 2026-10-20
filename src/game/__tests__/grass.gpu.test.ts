@@ -452,6 +452,23 @@ describe('grass on the game renderer', () => {
     expect(differing(still7, calm1), 'and standing as it does with none').toBe(0);
   });
 
+  it('stands as though never pressed on a frame that leaves the trample out, and is pressed again on the next that does not', async () => {
+    const trample = { origin: [0, 0] as [number, number], cell: 0.25, cols: 32, rows: 32, recovery: 6 };
+    await r.setGrass(field({ kinds: [FAIRWAY] }, false), { trample });
+    look(r, 4, 4, 8);
+    r.time = 20;
+    const never = await draw(r);
+    r.press(4, 4, 1.2, 1, 0);
+    r.time = 20.05;
+    const pressed = await draw(r);
+    expect(differing(pressed, never), 'pressed').toBeGreaterThan(200);
+    // a still of another moment: the grid holds this moment's presses, which are not that one's
+    r.economy = { ...FULL_ECONOMY, shadows: true, trample: false };
+    expect(differing(await draw(r, 'redraw', 'grass-trample-off'), never), 'left out, as never pressed').toBe(0);
+    r.economy = { ...FULL_ECONOMY, shadows: true };
+    expect(differing(await draw(r), pressed), 'and the presses kept for after').toBe(0);
+  });
+
   it('is pressed flat and darker where the game presses it, and stands again over its recovery', async () => {
     const trample = { origin: [0, 0] as [number, number], cell: 0.25, cols: 32, rows: 32, recovery: 6 };
     await r.setGrass(field({ kinds: [FAIRWAY] }, false), { trample });
