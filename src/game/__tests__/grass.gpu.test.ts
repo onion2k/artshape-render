@@ -414,6 +414,28 @@ describe('grass on the game renderer', () => {
     expect(differing(await draw(r), a), 'the same moment again').toBe(0);
   });
 
+  it('draws a dense field the same every frame: its blades listed in an order of their own, not as the GPU happens to finish them', async () => {
+    // a field of many chunks, so many workgroups race to append, seen low and far so blades cross at one depth everywhere
+    const cols = 160, rows = 160;
+    const mask = new Uint8Array(cols * rows);
+    for (let i = 0; i < mask.length; i++) mask[i] = 1 + (i % 7 === 0 ? 2 : (i * 31) % 3 === 0 ? 1 : 0);
+    await r.setGrass({ origin: [-16, -16], cell: 0.25, cols, rows, mask, heights: new Float32Array(cols * rows), kinds: [GREEN, FAIRWAY, ROUGH], seed: 5 });
+    r.camera.fov = 40; r.camera.near = 0.2; r.camera.far = 800;
+    r.camera.target = [4, 12, 0];
+    r.camera.position = [4, -14, 2.2];
+    r.wind = { direction: [1, 0.3], strength: 1, gustSize: 6, gustSpeed: 3 };
+    r.time = 7;
+    for (const antialias of ['none', 'msaa'] as const) {
+      r.look = { ...r.look, antialias };
+      await r.prepare();
+      const first = await draw(r, 'redraw', `grass-order-${antialias}`);
+      let worst = 0;
+      for (let i = 0; i < 24; i++) worst = Math.max(worst, differing(await draw(r), first));
+      expect(worst, `pixels that moved between frames of the same moment, ${antialias}`).toBe(0);
+    }
+    r.look = { ...r.look, antialias: 'none' };
+  });
+
   it('stands still with no wind, or on the rung that gives the wind up', async () => {
     await r.setGrass(field({ kinds: [ROUGH] }, false));
     look(r, 4, 4, 8);

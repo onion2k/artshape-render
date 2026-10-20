@@ -141,7 +141,12 @@ What to copy the shape of:
   thing without its picture (the field, the blades' growth, the thinning,
   the wind, the trample), and `grass-pass.ts` grows and draws it, lit by the
   scene's own fragment stage through `sceneWith`. The WGSL grows the same
-  blades as the TypeScript, and a GPU test holds the two equal. It is made
+  blades as the TypeScript, and a GPU test holds the two equal. The blades
+  are listed in an order of their own, not as the GPU finishes them: each
+  chunk's are counted (`tally`), the counts scanned into where each chunk's
+  run starts (`scan`), and each blade written at its chunk's start and its
+  rank in it (`grow`), so a still field draws the same every frame, at four
+  samples a pixel too, and the capacity keeps the same blades. It is made
   only when a game first calls `setGrass`. Its tests are `grass.test.ts` and
   `grass.gpu.test.ts`, and its cost is the `golf` scenes in `perf:gpu`.
 - **A shader variant:** toon (`SceneVariant.toon`). It is a module constant

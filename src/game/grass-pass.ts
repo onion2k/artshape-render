@@ -38,9 +38,11 @@ import {
 export const MAX_CHUNKS = 16384;
 /** Bytes a drawn blade takes in the list: where its root is, and its id. */
 const BLADE_BYTES = 16;
-/** The indirect draws and the counters: near's four words, far's four, the total, and three spare. */
+/** The indirect draws and the counters: near's four words, far's four, the total, the chunk entries, and two spare. */
 const COUNTS_WORDS = 12;
 const COUNTS_RESET = new Uint32Array([15, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+/** Bytes a chunk entry's tally takes: its near and far counts, and where each run starts. */
+const GROUP_BYTES = 16;
 
 /** What a blade's growth and its drawing both read: the frame's uniform and the kinds, and the grass's own hash. */
 const GRASS_COMMON = /* wgsl */ `
@@ -75,7 +77,17 @@ fn keepAt(d: f32) -> f32 {
 }
 `;
 
-/** The growth: a workgroup a chunk entry, its threads striding through the chunk's lattice. See bladesIn() in grass.ts. */
+/**
+ * The growth, in an order of its own. Three passes, each a workgroup a chunk
+ * entry but the scan: `tally` counts each chunk's near and far blades,
+ * `scan` turns the counts into where each chunk's run of blades starts (and
+ * sets the draws' counts, held to the capacity in the chunks' order), and
+ * `grow` writes each blade at its chunk's start and its rank in the chunk.
+ * Appending by one counter as the GPU happened to finish put the blades in
+ * a different order every frame, and where two met at one depth the first
+ * drawn won, so a few pixels of a still field flickered at four samples a
+ * pixel. See bladesIn() in grass.ts for which blades grow.
+ */
 export const GROW_WGSL = GRASS_COMMON + /* wgsl */ `
 @group(0) @binding(0) var<uniform> grass: Grass;
 @group(0) @binding(1) var<uniform> kinds: array<Kind, ${MAX_KINDS}>;
@@ -84,6 +96,7 @@ export const GROW_WGSL = GRASS_COMMON + /* wgsl */ `
 @group(0) @binding(4) var heights: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read_write> blades: array<vec4u>;
 @group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>, ${COUNTS_WORDS}>;
+@group(0) @binding(7) var<storage, read_write> groups: array<vec4u>;
 
 fn bladeKey(cx: i32, cy: i32, kind: u32, a: u32, b: u32) -> u32 {
   var h = grassHash(grass.seed);
@@ -92,8 +105,11 @@ fn bladeKey(cx: i32, cy: i32, kind: u32, a: u32, b: u32) -> u32 {
   return grassHash(h + ((kind << 16u) | (a << 8u) | b));
 }
 
-@compute @workgroup_size(64) fn grow(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
-  let c = chunks[wg.x];
+/** Whether the i-th blade of a chunk entry grows: 0 not, 1 near, 2 far (one triangle); and its entry in the list. */
+struct Blade { side: u32, entry: vec4u };
+
+fn bladeAt(c: vec4i, i: u32) -> Blade {
+  var none = Blade(0u, vec4u(0u));
   let n = u32(c.w);
   let kind = u32(c.z);
   let k = kinds[kind];
@@ -101,48 +117,133 @@ fn bladeKey(cx: i32, cy: i32, kind: u32, a: u32, b: u32) -> u32 {
   let cols = i32(grass.size.x);
   let rows = i32(grass.size.y);
   let tall = k.base.w * (1.0 + k.tip.w);
+  let a = i % n;
+  let b = i / n;
+  let key = bladeKey(c.x, c.y, kind, a, b);
+  let h = grassHash(key);
+  // jittered to a 256th of its square, so which cell it lands in is integer arithmetic, as grass.ts has it
+  let qa = a * 256u + (h & 255u);
+  let qb = b * 256u + ((h >> 8u) & 255u);
+  let gx = c.x * ${CHUNK} + i32((qa * ${CHUNK}u) / (256u * n));
+  let gy = c.y * ${CHUNK} + i32((qb * ${CHUNK}u) / (256u * n));
+  var grows = -1;
+  var z = 0.0;
+  if (gx >= 0 && gy >= 0 && gx < cols && gy < rows) {
+    grows = i32(textureLoad(mask, vec2i(gx, gy), 0).r) - 1;
+    z = textureLoad(heights, vec2i(gx, gy), 0).r;
+  } else if (grass.outsideKind >= 0.0) {
+    grows = i32(grass.outsideKind);
+    z = grass.outsideHeight;
+  }
+  if (grows != i32(kind)) { return none; }
+  let x = (f32(c.x) + f32(qa) / span) * grass.chunkSize + grass.origin.x;
+  let y = (f32(c.y) + f32(qb) / span) * grass.chunkSize + grass.origin.y;
+  let root = vec3f(x, y, z);
+  let id = (key & ~7u) | kind;
+  let d = distance(root, grass.eye);
+  if (grassUnit(grassHash(id + 1u)) >= keepAt(d) * (1.0 + BAND)) { return none; }
+  // in view: a sphere round the blade, as tall as it may be, bent any way
+  let centre = root + vec3f(0.0, 0.0, tall * 0.5);
+  for (var p = 0; p < 6; p++) {
+    if (dot(grass.planes[p].xyz, centre) + grass.planes[p].w < -tall) { return none; }
+  }
+  let entry = vec4u(bitcast<u32>(x), bitcast<u32>(y), bitcast<u32>(z), id);
+  // one triangle past the middle distance, the change dithered by the blade so it draws no line across the field
+  if (d > grass.mid * (0.95 + 0.1 * grassUnit(grassHash(id + 5u)))) { return Blade(2u, entry); }
+  return Blade(1u, entry);
+}
+
+var<workgroup> tallied: array<atomic<u32>, 2>;
+
+@compute @workgroup_size(64) fn tally(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  if (t == 0u) { atomicStore(&tallied[0], 0u); atomicStore(&tallied[1], 0u); }
+  workgroupBarrier();
+  let c = chunks[wg.x];
+  let n = u32(c.w);
   for (var i = t; i < n * n; i += 64u) {
-    let a = i % n;
-    let b = i / n;
-    let key = bladeKey(c.x, c.y, kind, a, b);
-    let h = grassHash(key);
-    // jittered to a 256th of its square, so which cell it lands in is integer arithmetic, as grass.ts has it
-    let qa = a * 256u + (h & 255u);
-    let qb = b * 256u + ((h >> 8u) & 255u);
-    let gx = c.x * ${CHUNK} + i32((qa * ${CHUNK}u) / (256u * n));
-    let gy = c.y * ${CHUNK} + i32((qb * ${CHUNK}u) / (256u * n));
-    var grows = -1;
-    var z = 0.0;
-    if (gx >= 0 && gy >= 0 && gx < cols && gy < rows) {
-      grows = i32(textureLoad(mask, vec2i(gx, gy), 0).r) - 1;
-      z = textureLoad(heights, vec2i(gx, gy), 0).r;
-    } else if (grass.outsideKind >= 0.0) {
-      grows = i32(grass.outsideKind);
-      z = grass.outsideHeight;
+    let side = bladeAt(c, i).side;
+    if (side != 0u) { atomicAdd(&tallied[side - 1u], 1u); }
+  }
+  workgroupBarrier();
+  if (t == 0u) { groups[wg.x] = vec4u(atomicLoad(&tallied[0]), atomicLoad(&tallied[1]), 0u, 0u); }
+}
+
+var<workgroup> sums: array<vec2u, 256>;
+
+@compute @workgroup_size(256) fn scan(@builtin(local_invocation_index) t: u32) {
+  // each thread a run of the chunk entries, summed, then the runs' sums scanned across the workgroup
+  let n = atomicLoad(&counts[9]);
+  let per = (n + 255u) / 256u;
+  let start = min(t * per, n);
+  let end = min(start + per, n);
+  var own = vec2u(0u);
+  for (var g = start; g < end; g++) { own += groups[g].xy; }
+  sums[t] = own;
+  workgroupBarrier();
+  for (var o = 1u; o < 256u; o *= 2u) {
+    var v = sums[t];
+    if (t >= o) { v += sums[t - o]; }
+    workgroupBarrier();
+    sums[t] = v;
+    workgroupBarrier();
+  }
+  var base = vec2u(0u);
+  if (t > 0u) { base = sums[t - 1u]; }
+  for (var g = start; g < end; g++) {
+    let e = groups[g];
+    groups[g] = vec4u(e.x, e.y, base.x, base.y);
+    base += e.xy;
+  }
+  if (t == 255u) {
+    // the near first, then as many far as there is room for: in the chunks' order, so the same blades every frame
+    let near = min(sums[255].x, grass.capacity);
+    let far = min(sums[255].y, grass.capacity - near);
+    atomicStore(&counts[1], near);
+    atomicStore(&counts[5], far);
+    atomicStore(&counts[8], near + far);
+  }
+}
+
+var<workgroup> chunkSide: u32;
+var<workgroup> marks: array<u32, 64>;
+
+@compute @workgroup_size(64) fn grow(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) t: u32) {
+  let c = chunks[wg.x];
+  if (t == 0u) { chunkSide = u32(c.w); }
+  // the same for every thread, so the rounds and their barriers are too
+  let n = workgroupUniformLoad(&chunkSide);
+  let g = groups[wg.x];
+  let nearRoom = atomicLoad(&counts[1]);
+  let farRoom = atomicLoad(&counts[5]);
+  var nearAt = g.z;
+  var farAt = g.w;
+  let rounds = (n * n + 63u) / 64u;
+  for (var r = 0u; r < rounds; r++) {
+    let i = r * 64u + t;
+    var b = Blade(0u, vec4u(0u));
+    if (i < n * n) { b = bladeAt(c, i); }
+    // near counted in the low half of a word and far in the high, scanned across the round in six steps
+    let own = select(0u, 1u, b.side == 1u) | select(0u, 65536u, b.side == 2u);
+    marks[t] = own;
+    workgroupBarrier();
+    for (var o = 1u; o < 64u; o *= 2u) {
+      var v = marks[t];
+      if (t >= o) { v += marks[t - o]; }
+      workgroupBarrier();
+      marks[t] = v;
+      workgroupBarrier();
     }
-    if (grows != i32(kind)) { continue; }
-    let x = (f32(c.x) + f32(qa) / span) * grass.chunkSize + grass.origin.x;
-    let y = (f32(c.y) + f32(qb) / span) * grass.chunkSize + grass.origin.y;
-    let root = vec3f(x, y, z);
-    let id = (key & ~7u) | kind;
-    let d = distance(root, grass.eye);
-    if (grassUnit(grassHash(id + 1u)) >= keepAt(d) * (1.0 + BAND)) { continue; }
-    // in view: a sphere round the blade, as tall as it may be, bent any way
-    let centre = root + vec3f(0.0, 0.0, tall * 0.5);
-    var seen = true;
-    for (var p = 0; p < 6; p++) {
-      if (dot(grass.planes[p].xyz, centre) + grass.planes[p].w < -tall) { seen = false; }
-    }
-    if (!seen) { continue; }
-    // a slot of the whole capacity first, so near and far together never pass it and never meet
-    if (atomicAdd(&counts[8], 1u) >= grass.capacity) { continue; }
-    let entry = vec4u(bitcast<u32>(x), bitcast<u32>(y), bitcast<u32>(z), id);
-    // one triangle past the middle distance, the change dithered by the blade so it draws no line across the field
-    if (d > grass.mid * (0.95 + 0.1 * grassUnit(grassHash(id + 5u)))) {
-      blades[grass.capacity - 1u - atomicAdd(&counts[5], 1u)] = entry;
-    } else {
-      blades[atomicAdd(&counts[1], 1u)] = entry;
-    }
+    let before = marks[t] - own;
+    let all = marks[63];
+    workgroupBarrier();
+    let nearBefore = before & 65535u;
+    let farBefore = before >> 16u;
+    let nearAll = all & 65535u;
+    let farAll = all >> 16u;
+    if (b.side == 1u && nearAt + nearBefore < nearRoom) { blades[nearAt + nearBefore] = b.entry; }
+    if (b.side == 2u && farAt + farBefore < farRoom) { blades[grass.capacity - 1u - (farAt + farBefore)] = b.entry; }
+    nearAt += nearAll;
+    farAt += farAll;
   }
 }
 `;
@@ -303,6 +404,8 @@ interface Resources {
   heights: GPUTexture;
   blades: GPUBuffer;
   counts: GPUBuffer;
+  /** Each chunk entry's tally and where its run starts in the list. */
+  groups: GPUBuffer;
   camera: GPUBuffer;
   /** Where the game may press, and its texture: a texel of nothing when there is no trample, since the binding must be filled. */
   pressing: Trample | null;
@@ -320,7 +423,7 @@ export class GrassPass {
   private drawLayout: GPUBindGroupLayout;
   private emptyLayout: GPUBindGroupLayout;
   private empty: GPUBindGroup;
-  private growPipeline!: GPUComputePipeline;
+  private growPipelines = {} as Record<'tally' | 'scan' | 'grow', GPUComputePipeline>;
   private pipelines = new Map<string, GPURenderPipeline>();
   /** A blade's draw pipeline for a build, near or far, at a count of samples a pixel: kept to make them again at four. */
   private drawPipeline: (v: GrassVariant, far: boolean, samples: number) => GPURenderPipelineDescriptor;
@@ -331,6 +434,8 @@ export class GrassPass {
   private res: Resources | null = null;
   private uniformData = new Float32Array(GRASS_FLOATS);
   private chunkData = new Int32Array(MAX_CHUNKS * 4);
+  /** The counters as they start a frame, with how many chunk entries it has in the tenth word, for the scan. */
+  private countsReset = COUNTS_RESET.slice();
   private planes = new Float32Array(24);
   /** Whether this frame grew any blades, and so whether there is anything to draw. */
   private grown = false;
@@ -353,6 +458,7 @@ export class GrassPass {
         { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
     this.drawLayout = device.createBindGroupLayout({
@@ -369,11 +475,12 @@ export class GrassPass {
     this.empty = device.createBindGroup({ label: 'grass nothing', layout: this.emptyLayout, entries: [] });
 
     const waits: Promise<unknown>[] = [];
-    waits.push(device.createComputePipelineAsync({
-      label: 'grass grow',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.growLayout] }),
-      compute: { module: shader(device, GROW_WGSL, 'grass grow'), entryPoint: 'grow' },
-    }).then((p) => { this.growPipeline = p; }));
+    const growModule = shader(device, GROW_WGSL, 'grass grow');
+    const growLayout = device.createPipelineLayout({ bindGroupLayouts: [this.growLayout] });
+    for (const step of ['tally', 'scan', 'grow'] as const)
+      waits.push(device.createComputePipelineAsync({
+        label: `grass ${step}`, layout: growLayout, compute: { module: growModule, entryPoint: step },
+      }).then((p) => { this.growPipelines[step] = p; }));
 
     // every build the ladder can step to, near and far, compiled up front as the scene's are
     const modules = new Map<string, GPUShaderModule>();
@@ -438,6 +545,7 @@ export class GrassPass {
     const counts = device.createBuffer({ label: 'grass counts', size: COUNTS_WORDS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
     device.queue.writeBuffer(counts, 0, COUNTS_RESET);
     const camera = device.createBuffer({ label: 'grass camera', size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const groups = emptyBuffer(device, MAX_CHUNKS * GROUP_BYTES, GPUBufferUsage.STORAGE, 'grass groups');
     const pressing = options.trample ? new Trample(options.trample) : null;
     const pressed = device.createTexture({
       label: 'grass trample', size: pressing ? [pressing.rect.cols, pressing.rect.rows] : [1, 1],
@@ -453,6 +561,7 @@ export class GrassPass {
         { binding: 4, resource: heights.createView() },
         { binding: 5, resource: { buffer: blades } },
         { binding: 6, resource: { buffer: counts } },
+        { binding: 7, resource: { buffer: groups } },
       ],
     });
     const drawWith = (through: GPUBuffer, label: string) => device.createBindGroup({
@@ -467,7 +576,7 @@ export class GrassPass {
     });
     this.res = {
       field, options, capacity, chunks: chunkKinds(field),
-      uniform, kinds, chunkBuffer, mask, heights, blades, counts, camera, pressing, pressed,
+      uniform, kinds, chunkBuffer, mask, heights, blades, counts, groups, camera, pressing, pressed,
       grow, draw: drawWith(camera, 'grass draw'), shadow: options.shadows ? drawWith(sunPass, 'grass shadow') : null,
     };
   }
@@ -476,7 +585,7 @@ export class GrassPass {
   clear() {
     const r = this.res;
     if (!r) return;
-    for (const b of [r.uniform, r.kinds, r.chunkBuffer, r.blades, r.counts, r.camera]) b.destroy();
+    for (const b of [r.uniform, r.kinds, r.chunkBuffer, r.blades, r.counts, r.groups, r.camera]) b.destroy();
     for (const t of [r.mask, r.heights, r.pressed]) t.destroy();
     this.res = null;
     this.grown = false;
@@ -497,7 +606,8 @@ export class GrassPass {
     const far = grassUniform(this.uniformData, r.field, r.options, { eye: camera.position, planes: this.planes, pixel, density, wind, time }, r.capacity)[11];
     const n = visibleChunks(r.field, r.chunks, this.planes, camera.position, far, this.chunkData);
     device.queue.writeBuffer(r.uniform, 0, this.uniformData);
-    device.queue.writeBuffer(r.counts, 0, COUNTS_RESET);
+    this.countsReset[9] = n;
+    device.queue.writeBuffer(r.counts, 0, this.countsReset);
     device.queue.writeBuffer(r.camera, 0, camera.viewProjection as Float32Array<ArrayBuffer>);
     // what the game pressed since the last frame, as one rectangle of the trample
     const d = r.pressing?.take();
@@ -511,8 +621,12 @@ export class GrassPass {
     if (n) {
       device.queue.writeBuffer(r.chunkBuffer, 0, this.chunkData, 0, n * 4);
       const pass = encoder.beginComputePass({ label: 'grass grow' });
-      pass.setPipeline(this.growPipeline);
       pass.setBindGroup(0, r.grow);
+      pass.setPipeline(this.growPipelines.tally);
+      pass.dispatchWorkgroups(n);
+      pass.setPipeline(this.growPipelines.scan);
+      pass.dispatchWorkgroups(1);
+      pass.setPipeline(this.growPipelines.grow);
       pass.dispatchWorkgroups(n);
       pass.end();
     }
