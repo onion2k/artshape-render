@@ -172,15 +172,18 @@ describe('what a particle is given', () => {
 describe('a game that does not ask', () => {
   // The hashes of the shaders at v0.24.0, which were taken (as SHA-256, then
   // again as these) from the text as it stood at 9cf02e5, before the change. The fog's struct and its phase function have been
-  // moved to be shared; spliced back in they are the same text to the byte,
-  // and the particles' own shaders are not touched at all.
-  it('compiles the fog and the particles from the same text it did at v0.24.0', () => {
+  // moved to be shared; spliced back in they are the same text to the byte.
+  // The particles' shaders were untouched until v0.49.0 gave a particle a
+  // shape: the struct grew a vec4 and the draw a branch on it, so their hashes
+  // are that version's, and that a disc's pixels did not move is held by
+  // `particlefog.gpu.test.ts` and `wind.gpu.test.ts` against the old pixels.
+  it('compiles the fog from the same text it did at v0.24.0, and the particles from v0.49.0\'s', () => {
     expect({
       FOG_WGSL: hash(FOG_WGSL), FOG_MSAA_WGSL: hash(FOG_MSAA_WGSL), FOG_BLEND_WGSL: hash(FOG_BLEND_WGSL),
       DRAW_WGSL: hash(DRAW_WGSL), SPRITE_WGSL: hash(SPRITE_WGSL),
     }).toEqual({
       FOG_WGSL: 'f004ea2e', FOG_MSAA_WGSL: 'd7419938', FOG_BLEND_WGSL: 'a074a786',
-      DRAW_WGSL: 'f2ed5e20', SPRITE_WGSL: 'ba632508',
+      DRAW_WGSL: '04c17500', SPRITE_WGSL: '7a568aa6',
     });
   });
 });

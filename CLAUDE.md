@@ -70,7 +70,7 @@ each pins today:
 | Consumer | Pin | Path used |
 | --- | --- | --- |
 | bearing | v0.22.1 | game |
-| ooerfish | v0.34.0 | game |
+| ooerfish | v0.49.0 | game |
 | ooergolf | v0.45.0 | game |
 | snappy | v0.46.0 | game, with grass |
 | chopdrop | v0.24.0 | game |
@@ -115,7 +115,17 @@ What to copy the shape of:
   and no wash the update is skipped as before, held by `wind-golden.json`, pixels
   from before the wind). `wash.test.ts` and `wind.test.ts` hold the field, the
   wind and the packings; `perf:gpu` has the `standard fire` scenes (about 12,000 live).
-  A fourth, **`GameRenderer.particleFog`** (`'behind'` by default, the old
+  A fourth, a **shape** (`Emit.shape`, `'disc'` | `'leaf'` | `'petal'`, and
+  `Emit.tumble`, v0.49.0; `docs/specs/particle-shapes.md`): the particle grew
+  a sixth vec4 (`SHAPE_CODE`, the tumble's spin and phase drawn from the slot's
+  hash in the emit pass) and the emitter a seventh; the vertex stage turns and
+  folds the corner into the shape's frame and the fragment measures a signed
+  distance there, behind a branch on a flat varying, so a disc's sums are the
+  ones they were (a disc pays the larger struct: `standard fire`, 13,800 live,
+  3.14 ms to 3.31 on apple/metal-3) (`particlefog-golden.json` and `wind-golden.json` unchanged;
+  `particlefog.test.ts`'s text hashes of the two shaders moved to v0.49.0's);
+  `shapes.gpu.test.ts` holds the silhouettes, the tumble and a fall of each to
+  `shapes-golden.json`. A fifth, **`GameRenderer.particleFog`** (`'behind'` by default, the old
   draw to the pixel; `'own'`): the particles and sprites drawn after the fog
   is laid on the scene, each fogged by its own distance by `fogAhead` (`fog.ts`,
   the closed form of the march with no shadows or cones, its WGSL spliced into

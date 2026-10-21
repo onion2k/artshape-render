@@ -524,6 +524,16 @@ What the measurements settled, so nobody has to re-argue it:
   is the sum, which the shader is held equal to). A wind set between frames
   blows from the next, and sprites, which the game places, are not moved by it.
   A game that sets none of these draws every particle as it did, to the pixel.
+- **Particles can be leaves and petals, from 0.49.0.** An `Emit`'s `shape` is
+  `'disc'` (left out: the soft round puff), `'leaf'` (a vesica, pointed at both
+  ends, twice as long as wide) or `'petal'` (round at the top with a notch, to a
+  point below), each a signed distance on the same camera-facing quad with a
+  soft edge. A shaped particle tumbles: it turns at its own rate, between half
+  of `tumble` turns a second (`TUMBLE_DEFAULT`, a quarter) and all of it, either
+  way round, and folds edge-on and back as it ages, all drawn from its own hash
+  in the emit pass, so no two are alike and nothing is kept; `tumble: 0` holds
+  each at its first angle. A disc takes the path it always did, to the pixel,
+  and pays about 5% of a frame of fourteen thousand live for the larger particle.
 - **Sprites are particles the game places.** `setSprites(data, count)`,
   eight floats each (`SPRITE_STRIDE`: position and size, colour and alpha),
   draws soft camera-facing puffs where the game says, every frame, with the

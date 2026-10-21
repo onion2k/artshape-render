@@ -27,10 +27,17 @@ import { AIR_WGSL, WASH_CAPACITY, WASH_EPSILON_MM, WASH_WGSL, WIND_AT, packWashe
 
 /** Floats a particle: position and age, velocity and life, colour and
  *  alpha, then size, growth, floor and gravity, then the colour it fades to
- *  and whether it does. Five vec4s. */
-export const PARTICLE_STRIDE = 20;
-/** Floats an emitter: six vec4s, the last the colour its particles fade to and whether they do. */
-export const EMITTER_STRIDE = 24;
+ *  and whether it does, then its shape and its tumble's spin and phase. Six vec4s. */
+export const PARTICLE_STRIDE = 24;
+/** Floats an emitter: seven vec4s, the sixth the colour its particles fade to and whether they do, the seventh their shape and tumble. */
+export const EMITTER_STRIDE = 28;
+
+/** What a particle is drawn as: the soft disc it always was, or a leaf or a petal, each a signed distance on the same quad. */
+export type ParticleShape = 'disc' | 'leaf' | 'petal';
+/** The shape's code in the pool: the disc is nought, so an emitter that says nothing takes the old path. */
+export const SHAPE_CODE: Record<ParticleShape, number> = { disc: 0, leaf: 1, petal: 2 };
+/** The most a leaf or a petal turns a second, in turns, unless the emitter says: a quarter, a slow tumble. */
+export const TUMBLE_DEFAULT = 0.25;
 /** Floats a sprite: position and size, colour and alpha. Two vec4s. */
 export const SPRITE_STRIDE = 8;
 /** How many sprites a frame may have. */
@@ -68,6 +75,21 @@ export interface Emit {
   gravity?: number;
   /** Below this height it dies: the ground, or the water, it lands on. */
   floor?: number;
+  /**
+   * What it is drawn as: `'disc'` (left out, the soft round puff every
+   * particle was), `'leaf'` (a vesica, pointed both ends, twice as long as
+   * wide) or `'petal'` (round at the top with a notch, to a point below).
+   * A shaped particle tumbles: it turns at its own rate and folds edge-on
+   * and back as it ages, both drawn from its own hash, so no two are alike.
+   */
+  shape?: ParticleShape;
+  /**
+   * The most a shaped particle turns, in turns a second (`TUMBLE_DEFAULT`
+   * left out); each draws its own rate between half of it and all of it,
+   * either way round. Nought holds every one at its first angle. A disc has
+   * no tumble to see.
+   */
+  tumble?: number;
 }
 
 /**
@@ -84,6 +106,10 @@ export function packEmitter(d: Float32Array, o: number, e: Emit, count: number, 
   d[o + 12] = e.life; d[o + 13] = e.size; d[o + 14] = e.growth ?? 0; d[o + 15] = e.floor ?? -1e9;
   d[o + 16] = e.gravity ?? 1; d[o + 17] = slot; d[o + 18] = e.lifeSpread ?? 0; d[o + 19] = seed;
   d[o + 20] = e.fade?.[0] ?? 0; d[o + 21] = e.fade?.[1] ?? 0; d[o + 22] = e.fade?.[2] ?? 0; d[o + 23] = e.fade ? 1 : 0;
+  // the shape, and the tumble only with one: a disc packs noughts, whatever it was told to tumble
+  const shape = SHAPE_CODE[e.shape ?? 'disc'] ?? 0;
+  const tumble = e.tumble ?? TUMBLE_DEFAULT;
+  d[o + 24] = shape; d[o + 25] = shape > 0 && Number.isFinite(tumble) && tumble > 0 ? tumble : 0; d[o + 26] = 0; d[o + 27] = 0;
 }
 
 const STRUCTS = `
@@ -93,6 +119,8 @@ struct Particle {
   colour: vec3f, alpha: f32,
   size: f32, growth: f32, floor: f32, gravity: f32,
   fade: vec3f, fading: f32,
+  // the shape's code, the tumble's rate in radians a second (signed) and its starting angle
+  shape: f32, spin: f32, phase: f32, spare: f32,
 };
 struct Emitter {
   pos: vec3f, count: f32,
@@ -101,6 +129,7 @@ struct Emitter {
   life: f32, size: f32, growth: f32, floor: f32,
   gravity: f32, slot: f32, lifeSpread: f32, seed: f32,
   fade: vec3f, fading: f32,
+  shape: f32, tumble: f32, spare0: f32, spare1: f32,
 };
 struct Frame {
   viewProj: mat4x4f,
@@ -165,6 +194,11 @@ fn unitDir(a: f32, b: f32) -> vec3f {
     p.gravity = e.gravity;
     p.fade = e.fade;
     p.fading = e.fading;
+    // a tumble of its own: between half the rate asked and all of it, either way round, from any angle
+    p.shape = e.shape;
+    p.spin = e.tumble * 6.28318530718 * (0.5 + 0.5 * hash(s + 8u)) * select(-1.0, 1.0, hash(s + 9u) > 0.5);
+    p.phase = hash(s + 10u) * 6.28318530718;
+    p.spare = 0.0;
     particles[slot] = p;
   }
 }
@@ -212,6 +246,7 @@ struct VsOut {
   @location(1) colour: vec3f,
   @location(2) alpha: f32,
   @location(3) fade: f32,
+  @location(4) @interpolate(flat) shape: f32,
 };
 
 @vertex fn vsMain(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VsOut {
@@ -230,6 +265,17 @@ struct VsOut {
   let world = p.pos + (frame.right * c.x + frame.up * c.y) * p.size;
   out.pos = frame.viewProj * vec4f(world, 1.0);
   out.uv = c;
+  out.shape = p.shape;
+  if (p.shape > 0.5) {
+    // the corner in the shape's own frame: turned back by the tumble's angle, and widened where the shape is
+    // folded toward edge-on, so the shape drawn in it is turned and narrowed on the quad. A linear map of the
+    // corner, so the rasteriser's interpolation of it is exact.
+    let angle = p.phase + p.spin * p.age;
+    let fold = mix(0.35, 1.0, 0.5 + 0.5 * cos(p.phase * 1.7 + p.spin * 0.6 * p.age));
+    let ca = cos(angle);
+    let sa = sin(angle);
+    out.uv = vec2f((c.x * ca + c.y * sa) / fold, -c.x * sa + c.y * ca);
+  }
   let t = p.age / p.life;
   out.colour = p.colour;
   if (p.fading > 0.0) { out.colour = mix(p.colour, p.fade, t * t * (3.0 - 2.0 * t)); }
@@ -239,11 +285,42 @@ struct VsOut {
   return out;
 }
 
+// A leaf: a vesica, two discs' overlap, pointed at both ends, 1.6 long by 0.8 wide, within the unit circle.
+fn sdLeaf(q: vec2f) -> f32 {
+  let p = abs(q);
+  let r = 1.0;
+  let d = 0.6;
+  let b = sqrt(r * r - d * d);
+  if ((p.y - b) * d > p.x * b) { return length(p - vec2f(0.0, b)); }
+  return length(p - vec2f(-d, 0.0)) - r;
+}
+// A petal: round above the middle and to a point below it, the two meeting at one width, with a notch at the top.
+fn sdPetal(q: vec2f) -> f32 {
+  var body: f32;
+  if (q.y >= 0.0) {
+    body = length(q) - 0.65;
+  } else {
+    let p = vec2f(abs(q.x), -q.y);
+    let r = 1.1;
+    let d = 0.45;
+    let b = sqrt(r * r - d * d);
+    if ((p.y - b) * d > p.x * b) { body = length(p - vec2f(0.0, b)); } else { body = length(p - vec2f(-d, 0.0)) - r; }
+  }
+  let notch = length(q - vec2f(0.0, 0.74)) - 0.22;
+  return max(body, -notch);
+}
+
 @fragment fn fsMain(in: VsOut) -> @location(0) vec4f {
   let r = length(in.uv);
   // one less the step up: the same curve as a step from one down to 0.3,
   // which with its edges that way round is whatever the compiler makes of it
-  let soft = (1.0 - smoothstep(0.3, 1.0, r)) * in.fade;
+  var soft = (1.0 - smoothstep(0.3, 1.0, r)) * in.fade;
+  if (in.shape > 0.5) {
+    // a shape has an edge, softened over a share of the quad rather than from a third of the way out
+    var d: f32;
+    if (in.shape < 1.5) { d = sdLeaf(in.uv); } else { d = sdPetal(in.uv); }
+    soft = (1.0 - smoothstep(-0.12, 0.12, d)) * in.fade;
+  }
   if (in.alpha <= 0.0) {
     // additive: colour on, nothing hidden
     return vec4f(finite(in.colour * soft), 0.0);
@@ -350,7 +427,7 @@ ${FOG_STRUCT_WGSL}${FOG_PHASE_WGSL}${FOG_AHEAD_WGSL}
 `;
 }
 
-export const DRAW_OWN_WGSL = ownFogged(DRAW_WGSL, '@location(3) fade: f32', 4, false);
+export const DRAW_OWN_WGSL = ownFogged(DRAW_WGSL, '@location(4) @interpolate(flat) shape: f32', 5, false);
 export const SPRITE_OWN_WGSL = ownFogged(SPRITE_WGSL, '@location(2) alpha: f32', 3, true);
 
 export class Particles {

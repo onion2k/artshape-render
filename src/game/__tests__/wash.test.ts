@@ -118,9 +118,9 @@ describe('an emitter packed with its fade', () => {
   const emit: Emit = { position: [1, 2, 3], velocity: [4, 5, 6], spread: 7, count: 8, life: 9, size: 10, colour: [0.1, 0.2, 0.3], alpha: 0.5 };
   const pack = (e: Emit) => { const d = new Float32Array(EMITTER_STRIDE).fill(-9); packEmitter(d, 0, e, 8, 3, 4); return d; };
 
-  it('gives the particle room for it: five vec4s, and the emitter still six', () => {
-    expect(PARTICLE_STRIDE).toBe(20);
-    expect(EMITTER_STRIDE).toBe(24);
+  it('gives the particle room for it: six vec4s, and the emitter seven, since the shape took one more of each', () => {
+    expect(PARTICLE_STRIDE).toBe(24);
+    expect(EMITTER_STRIDE).toBe(28);
   });
 
   it('holds the fade colour and a one in the spare vec4', () => {
