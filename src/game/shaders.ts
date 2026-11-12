@@ -30,6 +30,8 @@ import { CLEAR_FRAGMENT, CLEAR_STRUCT_SPLICE, CLEAR_VERTEX_SPLICES } from './cle
 import { SOFT_TONE_WGSL, TOON_MID, TOON_RAMP_WGSL, TOON_SHADE, TOON_SUN } from './toon';
 import { DITHER_WGSL } from './dither';
 import { FOCUS_WGSL } from './focus';
+import { GRASS_HASH_WGSL, GROUND_NOISE_WGSL } from './grass';
+import { SWAY_BINDINGS_WGSL, SWAY_SPLICES, SWAY_WGSL } from './sway';
 
 /** What a permutation of the scene shader may leave out. */
 export interface SceneVariant {
@@ -119,6 +121,14 @@ export interface SceneVariant {
    * (`CARD_COVERAGE_SPLICES`). The one-sample build, and every build that is not a card, are the text they were.
    */
   coverage?: boolean;
+  /**
+   * Whether the build is for a group that sways: the placement is moved along the wind, in the world, after the matrix,
+   * by `swayPlace` (see `sway.ts`), which reads the wind and the group's numbers from a second bind group. The grass's
+   * hash and noise are spliced in beside it. Not also a flowing, textured, carded or painted build, and the only one
+   * with any of it, so every other build is the text it was, to the byte; compiled when a swaying group is first handed
+   * in, not up front.
+   */
+  swaying?: boolean;
 }
 
 /** How many spotlights may carry a shadow map at once. */
@@ -870,7 +880,7 @@ export function sceneSource(variant: SceneVariant = {}): string {
  * vertex stage that fills in a `VsOut` is lit as a group is, in the same
  * build. `sceneSource` is this with a group's own.
  */
-export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false }: SceneVariant = {}): string {
+export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false, swaying = false }: SceneVariant = {}): string {
   let head = SCENE_HEAD, stage = vertex, material = SCENE_MATERIAL, fragment = SCENE_FRAGMENT;
   let flow = '';
   if (flowing) {
@@ -921,6 +931,14 @@ export function sceneWith(vertex: string, { cullLights = true, points = true, sh
     fragment = spliced(spliced(fragment, k.measure.from, k.measure.to, 'painted'), k.albedo.from, k.albedo.to, 'painted');
     flow = 'const PAINTED: bool = true;\n';
   }
+  if (swaying) {
+    // the swaying build is the plain or patterned build with the placement moved by the wind where it is put into the world
+    if (flowing || textured || carded || painted) throw new Error('the swaying build cannot also be the flowing, textured, carded or painted build: each is a build of its own and none is needed with sway');
+    if (!vertex.includes(SWAY_SPLICES.scene.from)) throw new Error('the swaying build needs the group\'s own vertex stage, which puts the placement into the world for it to move');
+    stage = spliced(stage, SWAY_SPLICES.scene.from, SWAY_SPLICES.scene.to, 'swaying');
+    material += GRASS_HASH_WGSL + GROUND_NOISE_WGSL + SWAY_WGSL + SWAY_BINDINGS_WGSL;
+    flow += 'const SWAYING: bool = true;\n';
+  }
   if (mirrored) {
     fragment = clipped(fragment);
     flow += 'const MIRRORED: bool = true;\n';
@@ -966,6 +984,12 @@ export const DEPTH_WGSL = `
   return viewProj * (model * vec4f(position, 1.0));
 }
 `;
+
+/**
+ * The depth pass for a group that sways: `DEPTH_WGSL` with the placement moved by the wind where it is put into the world,
+ * exactly as the swaying scene build moves it (`SWAY_SPLICES`), so a shadow and a contact shade bend with the tree.
+ */
+export const DEPTH_SWAY_WGSL = spliced(DEPTH_WGSL, SWAY_SPLICES.depth.from, SWAY_SPLICES.depth.to, 'swaying depth') + GRASS_HASH_WGSL + GROUND_NOISE_WGSL + SWAY_WGSL + SWAY_BINDINGS_WGSL;
 
 /**
  * The depth pass for a card group: `DEPTH_WGSL` with the card's uv, layer and cut, and a fragment stage that throws

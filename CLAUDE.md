@@ -383,6 +383,30 @@ What to copy the shape of:
   `VITE_GOLDEN=1`, the scene in `focusscene.ts`). `perf:gpu` has `standard focus` and `standard focus msaa`, and holds
   the focus to 0.5 ms over `standard` on the reference adapter.
 
+- **A vertex stage a group asks for, with its sum in two languages and its builds made when first handed it:** sway
+  (`sway.ts`, `GameGroup.sway`, v0.50.0). `swayAt` is the bend (the placement's origin read for the grass's own
+  gust, `gust` in `grass.ts`, on a steady lean; times a weight by height, nought at `from` and one at `height`;
+  along the wind and nought in a still wind), `SWAY_WGSL` its WGSL built from the same constants and spliced with the
+  grass's hash and noise (`GRASS_HASH_WGSL` and `GROUND_NOISE_WGSL`, which `grass-pass.ts` interpolates, its text
+  unmoved), `sway.gpu.test.ts` holding the two equal. It rides in a second bind group (group 1, vertex stage: the
+  renderer's wind and clock, written once a frame, and the group's own three numbers, once), so the frame uniform, the
+  first bind group and every vertex layout are what they were. `SceneVariant.swaying` is sixteen builds a half
+  (with patterns or without, whichever the first group needs) and `DEPTH_SWAY_WGSL` two depth pipelines, compiled
+  when `setStatic` or `setDynamic` is first handed such a group (`askSway`, `prepare()` waits, four samples too if
+  asked), the splices (`SWAY_SPLICES`) putting `swayPlace` where the placement is put into the world, so every other
+  build is the text it was. While the wind blows (`swayLive`) a swaying group takes the swaying build in the colour
+  pass, the sun's and spots' maps and the occlusion's prepass; otherwise, and until they are in, the build it would
+  have had without `sway`, so a still wind, a strength of nought and `economy.wind` false are its pixels to the bit.
+  A swaying static group is in the `'flowing'` half of the kept split and not baked, as a flowing group is. Clear
+  water's mirror draws it still. The renderer holds no bounds of a group: `swayReach` is what a game grows its
+  sun-shadow box by. `sway.test.ts` holds the sum, the packing and the refusals; `sway-unasked.test.ts` holds, from
+  hashes taken from v0.49.0 (`sway-unasked-golden.json`, by `unasked-text.ts` run against an archive of that tag), the
+  text of every shader that existed over every setting and kind, and the declarations of the layouts they are made
+  over (a node-side stand-in for the pixel goldens, which it does not replace); `shaders.test.ts` the build's words in
+  no other build; `sway.gpu.test.ts` the crown moving and not the foot, the sun's and a spot's shadow, the occlusion's
+  shade, nought-is-plain, every rung, both looks and each antialiasing mode, a kept frame, a mover, scale and the
+  refusals. `perf:gpu` has `standard trees`, `standard sway` and `standard sway still`.
+
 ## The test API
 
 A library's test API is its own constructors, run headless:
@@ -460,8 +484,8 @@ For anything new on the game path, say what it does:
 | Gate | Holds | Baseline | Tolerance |
 | --- | --- | --- | --- |
 | typecheck | every source compiles, GPU tests included | none | exact |
-| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,352 tests in 83 files with the dither | none | exact |
-| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards; 440 tests in 53 files with the splash rings, and the perf gate skipped unless asked, ~25 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`) | per test |
+| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,406 tests in 86 files with the sway | none | exact |
+| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards, sway; 440 tests in 53 files with the splash rings (and `sway.gpu.test.ts`'s 57, written with v0.50.0), and the perf gate skipped unless asked, ~25 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`) | per test |
 | perf:gpu | each scene's frame, by adapter; `standard` was 0.60 ms on an M4 Pro (`apple/metal-3`) | `src/game/__tests__/perf-baseline.json` | ±15% both ways: five runs of the unchanged tree spread 0.59–0.64 ms, and it failed a frame with the occlusion off (40% quicker) and one with four times the fog's steps (51% slower). An adapter with no baseline passes and says so. Run it on a quiet machine: another app on the GPU (an image generator was seen to) moves it 10–30%, and then a change is judged against its parent commit run alternately instead. |
 
 **Missing, and each is a house rule this project does not yet meet:**

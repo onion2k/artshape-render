@@ -85,3 +85,20 @@ export function paintedStandard(): GameGroup[] {
   const [ground, boxes] = standardScene();
   return [ground, { ...boxes, mesh: painted(split(boxes.mesh), { choice: 'gate' }) }];
 }
+
+/**
+ * The standard scene with its four hundred boxes standing as trees do: tall (a unit box scaled one and a fifth by one
+ * and a fifth by three), and, if `swaying`, each bent by the wind in the group's `sway` (a quarter of the box's own
+ * height at the top, nothing in the lower tenth), through the swaying builds in the colour pass, the sun's map and the
+ * occlusion's prepass. The ground is the standard one. With `swaying` false it is the same scene with no `sway`, the
+ * pair's difference being what the sway costs.
+ */
+export function swayStandard(swaying: boolean): GameGroup[] {
+  const [ground] = standardScene();
+  const trees = new Float32Array(400 * 16);
+  for (let i = 0; i < 400; i++) {
+    const x = (i % 20) * 4 - 38, y = Math.floor(i / 20) * 4 - 38;
+    trees.set([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, 3, 0, x, y, 0, 1], i * 16);
+  }
+  return [ground, { mesh: standardScene()[1].mesh, matrices: trees, albedo: [0.12, 0.38, 0.1], roughness: 0.8, ...(swaying ? { sway: { strength: 0.25, from: 0.1, height: 1 } } : {}) }];
+}

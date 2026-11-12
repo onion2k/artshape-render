@@ -27,7 +27,7 @@ import { FLOW_CLEAR, FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, packFlow }
 import { packTexture } from '../texture';
 import leafAlpha from './fixtures/leaf-alpha-256.b64?raw';
 import { judge, median, recorded } from './perf';
-import { paintedStandard, shoreScene, standardScene } from './scenes';
+import { paintedStandard, shoreScene, standardScene, swayStandard } from './scenes';
 import type { Emit } from '../particles';
 import type { Wash } from '../wash';
 
@@ -457,6 +457,22 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     await r.prepare();
     measured['shore painted'] = await time();
     console.log(`the paint's cost over 200 boulders: ${(measured['shore painted'] - measured.shore).toFixed(3)} ms`);
+    // the sway: the standard scene's four hundred boxes made trees and bent by a wind of strength one, in the colour pass, the
+    // sun's map and the occlusion's prepass, against the same group with the wind off the rung (drawn through the builds it
+    // would have had without `sway`), against the scene with no `sway` asked at all (`swayStandard(false)`)
+    r.wind = { direction: [1, 0.3], strength: 1, gustSize: 20, gustSpeed: 4 };
+    r.time = 12.5;
+    r.setStatic(swayStandard(false));
+    measured['standard trees'] = await time();
+    r.setStatic(swayStandard(true));
+    await r.prepare();
+    measured['standard sway'] = await time();
+    r.economy = { ...FULL_ECONOMY, shadows: true, wind: false };
+    measured['standard sway still'] = await time();
+    r.economy = { ...FULL_ECONOMY, shadows: true };
+    console.log(`the sway's cost over 400 trees: ${(measured['standard sway'] - measured['standard trees']).toFixed(3)} ms; with the rung off ${(measured['standard sway still'] - measured['standard trees']).toFixed(3)} ms`);
+    r.wind = { ...r.wind, strength: 0 };
+    r.time = 0;
     r.setStatic(standardScene());
     // the fire over the standard scene: four seconds of it let fill the pool first, then timed as it burns, with a wash, and with a wash that blows too gently to move anything
     for (let i = 0; i < 300; i++) { for (const e of FIRE) r.emit(e); r.frame(view, 'redraw', 1 / 60); }

@@ -40,6 +40,10 @@ would cost them something for nothing.
   faceted rock or wall carry a crisp stroke of pale paint, loaded at its head
   and dry at its tail, from `painted` in `mesh/paint.ts` and `Look.paint`; a
   game that asks for none of it draws what it did.
+- **Scenery that bends in the wind, from 0.50.0** — a group's `sway` has its
+  placements lean along the wind the grass bends in, foot still and crown
+  most, each at the phase of the gust where it stands, shadow and contact
+  shade bending with it; a game that asks for none of it draws what it did.
 - **Every mesh carries surface coordinates in millimetres** beside its
   0..1 uv, so a groove is the same width on a plate, a wire and a bead,
   and engraving and lettering are cut in real sizes.
@@ -496,6 +500,39 @@ What the measurements settled, so nobody has to re-argue it:
   baked again when they land. A game that asks for none of it compiles nothing
   more, makes no buffer or layout, and draws the frames of v0.37.0 to the bit,
   held by `painted-unasked.gpu.test.ts` against hashes written on the old code.
+- **A group can sway in the wind, from 0.50.0, in builds of its own.** `GameGroup.sway`
+  is `{ strength, from?, height }`, all in the mesh's own units (its z is its
+  height; a placement's scale carries them into the world): the most the top
+  bends in a wind of strength one at a gust's peak, the height below which
+  nothing moves (default the placement's origin), and the height at which it
+  bends in full. Each placement is moved along `GameRenderer.wind` in the
+  world, after its matrix, by `strength` times the weight at the vertex's
+  height (nought at `from`, one at `height`, the square of the way up between)
+  times the wind's strength times a steady quarter and, on top, three
+  quarters of the grass's own gust read at the placement's origin and
+  `GameRenderer.time`, so a tree bends as one thing and its neighbour is at
+  another phase. The same bend is in the colour pass, the sun's shadow map,
+  each spot's and the occlusion's depth prepass, so a tree's shadow and contact
+  shade move with it; normals are left as they are. `swayAt` in `sway.ts` is the
+  sum and `swayShift` its WGSL, from the same constants, spliced beside the
+  grass's own hash and noise, and held equal by `sway.gpu.test.ts`; `swayReach`
+  is the most a vertex can move, for a game that fits the sun's shadow to a
+  box. A group of `strength` nought, a still wind, and `economy.wind` false
+  draw through the builds the group would have had without `sway`, so they
+  are its pixels to the bit. A group with `sway` may have `materials`, an
+  `albedo` and patterns that do not flow, and is refused by name with a flow
+  kind, a ground texture, a card or paint. Sixteen builds of the scene shader
+  (the rungs of the ladder in both looks, with or without patterns, whichever
+  the first swaying group needs) and two depth pipelines are compiled the first
+  time such a group is handed in, again at four samples if asked for;
+  `prepare()` says when they are in, and until then the group is drawn still.
+  A static swaying group is drawn each frame over a kept frame, as a flowing
+  one is, and clear water's mirror of the scene draws it still. A game that asks
+  for none of it compiles nothing more, makes no buffer or layout, and draws
+  the frames of v0.49.0 to the bit: every shader that existed is the text it
+  was (`sway-unasked.test.ts`, from hashes of v0.49.0) and the goldens hold the
+  pixels. Its cost is `standard sway` against `standard trees` in `perf:gpu`
+  (four hundred swaying boxes three high). See `docs/specs/group-sway.md`.
 - **Toon is a look, and a tone.** `look.shading = 'toon'` draws every
   group through a permutation that lights a surface at its own colour, in
   one smooth ramp from a shade to the full sun, and tints the sky's light by
@@ -801,7 +838,7 @@ that leaks a line into them is caught.
 
 ## Checking it
 
-    npm test          1,071 tests, node
+    npm test          1,406 tests, node
     npm run test:gpu  164 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck

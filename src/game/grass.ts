@@ -380,6 +380,40 @@ export function widen(kept: number): number {
   return Math.min(MOST_WIDENED, 1 / Math.sqrt(Math.max(kept, 1 / MOST_WIDENED ** 2)));
 }
 
+/**
+ * The gust's two octaves: the share of the first, the share of the second (twice the frequency) and where the second
+ * is shifted to, so that it is not the first again. Said once here: `gust` below, and the WGSL of a swaying group
+ * (`sway.ts`), which reads the gust at a placement's origin as the grass reads it at a blade's root.
+ */
+export const GUST_BASE = 0.65;
+export const GUST_OCTAVE = 0.35;
+export const GUST_SHIFT_U = 5.2;
+export const GUST_SHIFT_V = 1.3;
+
+/** The grass's hash, as WGSL, as `hash` and `unit` below are in TypeScript: a blade's chance is read from its place, never from a generator. */
+export const GRASS_HASH_WGSL = `fn grassHash(n: u32) -> u32 {
+  var x = n * 747796405u + 2891336453u;
+  x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+  return (x >> 22u) ^ x;
+}
+fn grassUnit(h: u32) -> f32 { return f32(h >> 8u) / 16777216.0; }
+`;
+
+/** Value noise over the ground, as `noise2` below, as WGSL, after `GRASS_HASH_WGSL`. */
+export const GROUND_NOISE_WGSL = `fn groundNoise(p: vec2f) -> f32 {
+  let i = floor(p);
+  let f = p - i;
+  let s = f * f * (3.0 - 2.0 * f);
+  let ix = bitcast<u32>(i32(i.x));
+  let iy = bitcast<u32>(i32(i.y));
+  let a = grassUnit(grassHash(grassHash(ix) + iy));
+  let b = grassUnit(grassHash(grassHash(ix + 1u) + iy));
+  let c = grassUnit(grassHash(grassHash(ix) + iy + 1u));
+  let d = grassUnit(grassHash(grassHash(ix + 1u) + iy + 1u));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+`;
+
 function noise2(u: number, v: number): number {
   const iu = Math.floor(u), iv = Math.floor(v);
   const fu = u - iu, fv = v - iv;
@@ -401,7 +435,7 @@ export function gust(x: number, y: number, wind: Wind, time: number): number {
   const [dx, dy] = l > 0 ? [wind.direction[0] / l, wind.direction[1] / l] : [1, 0];
   const size = Math.max(wind.gustSize, 1e-6);
   const u = (x * dx + y * dy - wind.gustSpeed * time) / size, v = (-x * dy + y * dx) / size;
-  return 0.65 * noise2(u, v) + 0.35 * noise2(2 * u + 5.2, 2 * v + 1.3);
+  return GUST_BASE * noise2(u, v) + GUST_OCTAVE * noise2(2 * u + GUST_SHIFT_U, 2 * v + GUST_SHIFT_V);
 }
 
 /**

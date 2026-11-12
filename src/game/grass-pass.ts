@@ -30,7 +30,7 @@ import { emptyBuffer, shader, type Gpu } from '../gpu/context';
 import type { Camera } from '../gpu/camera';
 import { sceneWith, type SceneVariant } from './shaders';
 import {
-  BAND, CAPACITY, CHUNK, GRASS_FLOATS, MAX_BEND, MAX_KINDS, Trample, chunkKinds, frustumPlanes, grassUniform, kindsUniform,
+  BAND, CAPACITY, CHUNK, GRASS_FLOATS, GRASS_HASH_WGSL, GROUND_NOISE_WGSL, MAX_BEND, MAX_KINDS, Trample, chunkKinds, frustumPlanes, grassUniform, kindsUniform,
   visibleChunks, type GrassField, type GrassOptions, type Wind,
 } from './grass';
 
@@ -64,13 +64,7 @@ const BAND: f32 = ${BAND};
 const MAX_BEND: f32 = ${MAX_BEND};
 
 // The particles' hash, and grass.ts's: a blade's chance is read from its place, never from a generator.
-fn grassHash(n: u32) -> u32 {
-  var x = n * 747796405u + 2891336453u;
-  x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
-  return (x >> 22u) ^ x;
-}
-fn grassUnit(h: u32) -> f32 { return f32(h >> 8u) / 16777216.0; }
-/** The share of blades kept at a distance: see keep() in grass.ts. */
+${GRASS_HASH_WGSL}/** The share of blades kept at a distance: see keep() in grass.ts. */
 fn keepAt(d: f32) -> f32 {
   let base = select((grass.near / d) * (grass.near / d), 1.0, d <= grass.near);
   return base * (1.0 - smoothstep(grass.far * 0.75, grass.far, d)) * grass.density;
@@ -271,19 +265,7 @@ const FAR_U = array<f32, 3>(0.0, 0.0, 1.0);
 const FAR_ACROSS = array<f32, 3>(-0.5, 0.5, 0.0);
 
 /** Value noise over the ground, nought to one, as noise2 in grass.ts: patches of grass, and the gusts. */
-fn groundNoise(p: vec2f) -> f32 {
-  let i = floor(p);
-  let f = p - i;
-  let s = f * f * (3.0 - 2.0 * f);
-  let ix = bitcast<u32>(i32(i.x));
-  let iy = bitcast<u32>(i32(i.y));
-  let a = grassUnit(grassHash(grassHash(ix) + iy));
-  let b = grassUnit(grassHash(grassHash(ix + 1u) + iy));
-  let c = grassUnit(grassHash(grassHash(ix) + iy + 1u));
-  let d = grassUnit(grassHash(grassHash(ix + 1u) + iy + 1u));
-  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
-}
-
+${GROUND_NOISE_WGSL}
 /**
  * How far the wind bends a blade of the give it has, rooted at p, in radians, as
  * bend() in grass.ts: the gust there, carried downwind by the game's time,
@@ -378,7 +360,7 @@ fn windBend(p: vec2f, give: f32, phase: f32) -> f32 {
 `;
 
 /** The scene variants a blade is drawn through: a group's, without the patterns, and always matte. */
-type GrassVariant = Required<Omit<SceneVariant, 'patterned' | 'matte' | 'flowing' | 'textured' | 'carded' | 'coverage' | 'painted' | 'mirrored'>>;
+type GrassVariant = Required<Omit<SceneVariant, 'patterned' | 'matte' | 'flowing' | 'textured' | 'carded' | 'coverage' | 'painted' | 'mirrored' | 'swaying'>>;
 
 function variantKey(v: GrassVariant, far: boolean, samples = 1) {
   return `${v.cullLights ? 'c' : 'n'}${v.points ? 'p' : 's'}${v.shadows ? 'S' : 'f'}${v.toon ? 't' : 'r'}${far ? 'F' : 'N'}${samples > 1 ? `x${samples}` : ''}`;
