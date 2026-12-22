@@ -19,6 +19,9 @@
  * no symptom but the picture.
  */
 import type { Vec3 } from '../geom/types';
+import { boxInFrustum, frustumPlanes } from './frustum';
+
+export { frustumPlanes };
 
 export type Rgb = [number, number, number];
 
@@ -277,27 +280,6 @@ export function chunkKinds(f: GrassField): { cols: number; rows: number; bits: U
 }
 
 /**
- * The six planes of a camera's frustum from its view-projection (column
- * major, depth nought to one as WebGPU clips it), each as a normal and a
- * distance, normalised, inside where it is positive: left, right, bottom,
- * top, near, far.
- */
-export function frustumPlanes(m: Float32Array, out = new Float32Array(24)): Float32Array {
-  const row = (i: number) => [m[i], m[4 + i], m[8 + i], m[12 + i]];
-  const [r0, r1, r2, r3] = [row(0), row(1), row(2), row(3)];
-  const planes = [
-    r3.map((v, k) => v + r0[k]), r3.map((v, k) => v - r0[k]),
-    r3.map((v, k) => v + r1[k]), r3.map((v, k) => v - r1[k]),
-    r2, r3.map((v, k) => v - r2[k]),
-  ];
-  planes.forEach((p, i) => {
-    const l = Math.hypot(p[0], p[1], p[2]) || 1;
-    out.set([p[0] / l, p[1] / l, p[2] / l, p[3] / l], i * 4);
-  });
-  return out;
-}
-
-/**
  * The chunks the camera sees within `far`, as entries of four integers
  * (chunk x, chunk y, kind, lattice a side), one for each kind grown in the
  * chunk, into `out`: how many. Beyond the grid, only if the field has an
@@ -336,15 +318,6 @@ export function visibleChunks(f: GrassField, chunks: ReturnType<typeof chunkKind
       }
     }
   return count;
-}
-
-/** Whether a box is at least partly inside every plane: its corner furthest along each plane's normal is inside. */
-function boxInFrustum(p: Float32Array, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean {
-  for (let i = 0; i < 24; i += 4) {
-    const x = p[i] >= 0 ? x1 : x0, y = p[i + 1] >= 0 ? y1 : y0, z = p[i + 2] >= 0 ? z1 : z0;
-    if (p[i] * x + p[i + 1] * y + p[i + 2] * z + p[i + 3] < 0) return false;
-  }
-  return true;
 }
 
 function smoothstep(a: number, b: number, x: number): number {

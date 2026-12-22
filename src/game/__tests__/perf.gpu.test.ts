@@ -27,7 +27,7 @@ import { FLOW_CLEAR, FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, packFlow }
 import { packTexture } from '../texture';
 import leafAlpha from './fixtures/leaf-alpha-256.b64?raw';
 import { judge, median, recorded } from './perf';
-import { paintedStandard, shoreScene, standardScene, swayStandard } from './scenes';
+import { paintedStandard, shoreScene, spannedStandard, standardScene, swayStandard } from './scenes';
 import type { Emit } from '../particles';
 import type { Wash } from '../wash';
 
@@ -232,6 +232,10 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     for (let i = 0; i < WARM_UP; i++) r.frame(view);
     await gpu.queue.onSubmittedWorkDone();
     measured.standard = await time();
+    // the same scene handed over in spans, most of it in view: what the tests and the broken-up draws cost where they save little
+    r.setStatic(spannedStandard());
+    measured['standard spans'] = await time();
+    r.setStatic(standardScene());
 
     // the golf field over the same scene, its ground painted the rough's colour as a game would
     const [ground, boxes] = standardScene();

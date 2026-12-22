@@ -72,12 +72,14 @@ each pins today:
 | bearing | v0.22.1 | game |
 | ooerfish | v0.49.0 | game |
 | ooergolf | v0.45.0 | game |
-| snappy | v0.46.0 | game, with grass |
-| chopdrop | v0.24.0 | game |
-| pushminer | v0.16.1 | game |
-| coinpush, artshape-game-template | v0.16.0 | game |
-| heist, artshape (the still-life viewer) | v0.15.0 | render (`Viewer`) |
-| arena, chess | v0.13.0 | game, and render for stills |
+| snappy | v0.48.0 | game, with grass |
+| chopdrop | v0.25.0 | game |
+| pushminer | v0.23.0 | game |
+| artshape-game-template | v0.22.2 | game |
+| coinpush | v0.16.0 | game |
+| artshape (the still-life viewer) | v0.49.1 | render (`Viewer`) |
+| heist | v0.15.0 | render (`Viewer`) |
+| arena, chess, ooerrace | v0.13.0 | game, and render for stills |
 
 A change to the game path must leave a game that does not ask for it
 drawing the same frame to the pixel, and boot no slower. Both can be proved
@@ -407,6 +409,16 @@ What to copy the shape of:
   shade, nought-is-plain, every rung, both looks and each antialiasing mode, a kept frame, a mover, scale and the
   refusals. `perf:gpu` has `standard trees`, `standard sway` and `standard sway still`.
 
+- **A group cut into parts that each pass culls for itself:** spans (`GameGroup.spans`, `frustum.ts`, v0.51.0). The arithmetic
+  is pure and run under node: `viewPlanes` (the grass's `frustumPlanes`, and the sizes of the rows added up to make
+  each, which the slack is a share of), `boxInView`, `runsInView` (neighbours in view as one draw) and `checkSpans`
+  (refusals by name, made by `setStatic` and `setDynamic` before anything is let go). The renderer has one road for a
+  group's draw, `drawSeen`, handed the planes of the pass's own matrix, or null to draw whole (the kept bake and the
+  water's mirror). A new pass that draws group geometry says which planes it hands over, and `spans.gpu.test.ts` counts
+  what it draws. `frustum.test.ts` holds the box test to a brute force in 32-bit floats, at the camera's matrix, a
+  spot's and the sun's; `spans.gpu.test.ts` the bytes whole and in spans, and the triangles each pass draws;
+  `perf:gpu` has `standard spans`.
+
 ## The test API
 
 A library's test API is its own constructors, run headless:
@@ -467,6 +479,9 @@ For anything new on the game path, say what it does:
   depth, and after which the particles, effects and fog are drawn when there
   is clear water), the fog march (which reads depth), bloom, and
   the half-float frame (held by `finite`; see `overflow.gpu.test.ts`)
+- **spans:** a new pass that draws group geometry hands `drawSeen` its own matrix's planes, or null where it may see
+  what the pass it was culled by does not; a new thing that moves a vertex out of where it was placed (as sway and
+  clear water's swells do) is refused by `checkSpans`
 - **capacity:** at nothing, at capacity and past it. What is kept is fixed
   at construction, and past capacity it is dropped, never grown.
 - **resize:** a size of one pixel, an odd size, and resized mid-run
@@ -484,8 +499,8 @@ For anything new on the game path, say what it does:
 | Gate | Holds | Baseline | Tolerance |
 | --- | --- | --- | --- |
 | typecheck | every source compiles, GPU tests included | none | exact |
-| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,406 tests in 86 files with the sway | none | exact |
-| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards, sway; 440 tests in 53 files with the splash rings (and `sway.gpu.test.ts`'s 57, written with v0.50.0), and the perf gate skipped unless asked, ~25 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`) | per test |
+| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,434 tests in 87 files with the spans | none | exact |
+| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards, sway, spans; 543 tests in 58 files with the spans, and seven in two files skipped unless asked (the perf gate among them), ~25 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`) | per test |
 | perf:gpu | each scene's frame, by adapter; `standard` was 0.60 ms on an M4 Pro (`apple/metal-3`) | `src/game/__tests__/perf-baseline.json` | ±15% both ways: five runs of the unchanged tree spread 0.59–0.64 ms, and it failed a frame with the occlusion off (40% quicker) and one with four times the fog's steps (51% slower). An adapter with no baseline passes and says so. Run it on a quiet machine: another app on the GPU (an image generator was seen to) moves it 10–30%, and then a change is judged against its parent commit run alternately instead. |
 
 **Missing, and each is a house rule this project does not yet meet:**

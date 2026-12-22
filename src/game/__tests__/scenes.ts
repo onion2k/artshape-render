@@ -5,7 +5,7 @@
 import { MeshBuilder, type Mesh } from '../../mesh/types';
 import { painted, split } from '../../mesh/paint';
 import { boulder } from '../../parts/lowpoly';
-import type { GameGroup } from '../renderer';
+import type { GameGroup, Span } from '../renderer';
 
 /** A flat square of `size`, facing up. */
 function plane(size: number): Mesh {
@@ -101,4 +101,42 @@ export function swayStandard(swaying: boolean): GameGroup[] {
     trees.set([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, 3, 0, x, y, 0, 1], i * 16);
   }
   return [ground, { mesh: standardScene()[1].mesh, matrices: trees, albedo: [0.12, 0.38, 0.1], roughness: 0.8, ...(swaying ? { sway: { strength: 0.25, from: 0.1, height: 1 } } : {}) }];
+}
+
+/**
+ * The standard scene handed over in spans (`GameGroup.spans`): its ground cut into sixty-four squares of seventy-five
+ * units, two triangles each, a span a square, and its four hundred boxes sorted into sixteen squares of five by five, a
+ * span a square of placements. From the home view every box is in every pass, and only ground squares are left out, two
+ * triangles each, so the scene is what spans cost where they save next to nothing: the test of eighty boxes a pass, and
+ * the draws the ground breaks into.
+ */
+export function spannedStandard(): GameGroup[] {
+  const [ground, boxes] = standardScene();
+  const floor = new MeshBuilder();
+  const squares: Span[] = [];
+  for (let j = 0; j < 8; j++)
+    for (let i = 0; i < 8; i++) {
+      const x0 = -300 + i * 75, y0 = -300 + j * 75, base = floor.vertexCount;
+      floor.vertex(x0, y0, 0, 0, 0, 1, 0, 0);
+      floor.vertex(x0 + 75, y0, 0, 0, 0, 1, 1, 0);
+      floor.vertex(x0 + 75, y0 + 75, 0, 0, 0, 1, 1, 1);
+      floor.vertex(x0, y0 + 75, 0, 0, 0, 1, 0, 1);
+      floor.quad(base, base + 1, base + 2, base + 3);
+      squares.push({ first: squares.length * 2, count: 2, box: { min: [x0, y0, 0], max: [x0 + 75, y0 + 75, 0] } });
+    }
+  const matrices = new Float32Array(400 * 16);
+  const blocks: Span[] = [];
+  for (let b = 0; b < 16; b++) {
+    for (let k = 0; k < 25; k++) {
+      const i = (b % 4) * 5 + (k % 5), j = Math.floor(b / 4) * 5 + Math.floor(k / 5), from = (j * 20 + i) * 16;
+      matrices.set(boxes.matrices.subarray(from, from + 16), (b * 25 + k) * 16);
+    }
+    // the first and last boxes of the square, each 1.2 across and 1.6 tall about its place
+    const x = (b % 4) * 20 - 38, y = Math.floor(b / 4) * 20 - 38;
+    blocks.push({ first: b * 25, count: 25, box: { min: [x - 0.6, y - 0.6, 0], max: [x + 16.6, y + 16.6, 1.6] } });
+  }
+  return [
+    { ...ground, mesh: floor.build(), spans: { of: 'triangles', list: squares } },
+    { ...boxes, matrices, spans: { of: 'placements', list: blocks } },
+  ];
 }
