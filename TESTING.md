@@ -303,6 +303,16 @@ read the blades' own pixels. And a camera sweep cannot tell a blade that
 blinks out from one that shrinks, since the camera's own movement swamps
 both: the shrinking is held by one blade at a known rank.
 
+**Wait for the GPU in batches, and stop when given up on.** The thinning is
+read at 163 distances, and one by one that was over eight hundred waits, each
+behind whatever else the GPU had to do. On a busy one it ran past its thirty
+seconds, and vitest moves on without stopping it: it went on turning the
+camera of the renderer the later tests share, and six to eleven of them
+failed for it. It now draws sixteen distances before it waits for any, and
+throws once its `signal` is aborted. With 40 ms put on every wait it takes a
+second, where it took over thirty. A long loop over a renderer that other
+tests share wants both.
+
 **`perf:gpu` wants a quiet GPU.** It holds each scene to a baseline for
 the adapter within 15% both ways. Another app on the GPU (an image
 generator was seen to) moves every scene 10-30% together; when the

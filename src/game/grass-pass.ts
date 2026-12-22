@@ -673,11 +673,14 @@ export class GrassPass {
     return c ? { near: c[1], far: c[5] } : { near: 0, far: 0 };
   }
 
-  /** The blades the last frame drew, near and far, each where its root is and its id: read back, for a test. */
+  /**
+   * The blades the last frame drew, near and far, each where its root is and its id: read back, for a test. The
+   * counts and the blades are copied together, before either is waited for, so both are that frame's however many
+   * are drawn before the reading lands.
+   */
   async blades(): Promise<{ near: { x: number; y: number; z: number; id: number }[]; far: { x: number; y: number; z: number; id: number }[] }> {
     const r = this.res;
-    const c = await this.read('counts');
-    const b = await this.read('blades');
+    const [c, b] = await Promise.all([this.read('counts'), this.read('blades')]);
     if (!r || !c || !b) return { near: [], far: [] };
     const f = new Float32Array(b.buffer);
     const at = (i: number) => ({ x: f[i * 4], y: f[i * 4 + 1], z: f[i * 4 + 2], id: b[i * 4 + 3] });

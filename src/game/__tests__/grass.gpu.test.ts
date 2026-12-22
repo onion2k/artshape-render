@@ -246,24 +246,39 @@ describe('grass on the game renderer', () => {
     expect(bands[3] / bands[2], 'and again').toBeGreaterThan(1.1);
   });
 
-  it('thins with distance without a step, and grows nothing past its far distance', async () => {
+  it('thins with distance without a step, and grows nothing past its far distance', async ({ signal }) => {
     const f = field({ outside: { kind: 2, height: 0 } });
     const levels = { near: 10, mid: 20, far: 60 };
     await r.setGrass(f, levels);
+    const distances: number[] = [];
+    for (let d = 8; d < 90; d *= 1.015) distances.push(d);
     const counts: number[] = [];
     const frames: Pixels[] = [];
+    // Drawn sixteen at a time, each to a target of its own, and only then waited for. Waited for one by one the sweep
+    // was over eight hundred waits on the GPU, each behind whatever else it had to do, and on a busy one it ran past
+    // the time a test is given.
+    const targets = Array.from({ length: 16 }, () => gpu.device.createTexture({ size: [SIZE, SIZE], format: gpu.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }));
     try {
-    for (let d = 8; d < 90; d *= 1.015) {
-      look(r, 4, 4, d);
-      frames.push(await draw(r));
-      const n = await r.grassDrawn();
-      counts.push(n.near + n.far);
-      const { near, far } = await r.grassBlades();
-      const eye = r.camera.position;
-      for (const b of [...near, ...far]) expect(Math.hypot(b.x - eye[0], b.y - eye[1], b.z - eye[2])).toBeLessThanOrEqual(levels.far);
-    }
+      for (let i = 0; i < distances.length; i += targets.length) {
+        const batch = await Promise.all(distances.slice(i, i + targets.length).map((d, k) => {
+          look(r, 4, 4, d);
+          r.frame(targets[k].createView(), 'redraw');
+          return Promise.all([[...r.camera.position], r.grassBlades(), readPixels(gpu, targets[k])] as const);
+        }));
+        // given up on, it leaves the renderer alone: the tests after it have the same one, and it went on turning
+        // their camera and drawing over their frames
+        signal.throwIfAborted();
+        for (const [eye, { near, far }, px] of batch) {
+          frames.push(px);
+          counts.push(near.length + far.length);
+          // the farthest of them alone is asserted: an assertion for each blade of each frame was most of the test
+          let farthest = 0;
+          for (const b of [...near, ...far]) farthest = Math.max(farthest, Math.hypot(b.x - eye[0], b.y - eye[1], b.z - eye[2]));
+          expect(farthest).toBeLessThanOrEqual(levels.far);
+        }
+      }
     } finally {
-      look(r, 4, 4, 12);
+      for (const t of targets) t.destroy();
     }
     // a step of the camera changes the count by the share the distance takes, and by chance: which blades' ranks fall
     // across the line is a draw, whose spread is about the square root of the count
@@ -320,6 +335,19 @@ describe('grass on the game renderer', () => {
     expect(Math.abs(half.near.length / whole.near.length - 0.55)).toBeLessThan(0.55 * 0.05);
     const ids = new Set(whole.near.map((b) => b.id));
     expect(half.near.every((b) => ids.has(b.id))).toBe(true);
+  });
+
+  it('reads back the blades of the frame it was asked after, whatever is drawn before the reading lands', async () => {
+    await r.setGrass(field(), { near: 1000, mid: 1000, far: 2000 });
+    r.frame(target.createView());
+    const alone = await r.grassBlades();
+    r.frame(target.createView());
+    const asked = r.grassBlades();
+    r.economy = { ...FULL_ECONOMY, shadows: true, grass: 0.25 };
+    r.frame(target.createView());
+    const ids = (b: { near: { id: number }[]; far: { id: number }[] }) => [...b.near, ...b.far].map((x) => x.id).sort((x, y) => x - y);
+    expect(alone.near.length, 'blades to tell apart').toBeGreaterThan(1000);
+    expect(ids(await asked)).toEqual(ids(alone));
   });
 
   it('draws its capacity and no more, with no error, when the field has more', async () => {

@@ -914,7 +914,7 @@ page's canvas left as it was.
 ## Checking it
 
     npm test          1,464 tests, node
-    npm run test:gpu  610 tests, headless Chrome with a real device
+    npm run test:gpu  611 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 
