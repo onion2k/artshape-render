@@ -102,19 +102,25 @@ export function analyseConnectivity(
   const vx = new Float64Array(vertexTotal);
   const vy = new Float64Array(vertexTotal);
   const vz = new Float64Array(vertexTotal);
-  const vOwner = new Int32Array(vertexTotal);
   const tri = new Int32Array(triangleTotal * 3);
   const tOwner = new Int32Array(triangleTotal);
+  // Where each placement's own vertices and triangles start, and the box round
+  // them: the last pass asks about one placement at a time, and without these
+  // it read the whole piece to find each one.
+  const vStart = new Int32Array(n + 1);
+  const tStart = new Int32Array(n + 1);
+  const boxes = new Float64Array(n * 6);
 
   let vo = 0, to = 0;
   for (let i = 0; i < n; i++) {
+    vStart[i] = vo;
+    tStart[i] = to;
     const { part, matrix } = assembly.placements[i];
     const { positions, indices } = part.mesh;
     const base = vo;
     for (let v = 0; v < positions.length; v += 3) {
       const w = transformPoint(matrix, [positions[v], positions[v + 1], positions[v + 2]]);
       vx[vo] = w[0]; vy[vo] = w[1]; vz[vo] = w[2];
-      vOwner[vo] = i;
       vo++;
     }
     for (let t = 0; t < indices.length; t += 3) {
@@ -124,7 +130,10 @@ export function analyseConnectivity(
       tOwner[to] = i;
       to++;
     }
+    boundsOf(vx, vy, vz, vStart[i], vo, boxes, i * 6);
   }
+  vStart[n] = vo;
+  tStart[n] = to;
 
   // --- broad phase: triangles into a sparse uniform grid ---
   const key = (ix: number, iy: number, iz: number) =>
@@ -167,6 +176,17 @@ export function analyseConnectivity(
   const tol2 = tolerance * tolerance;
   const stamp = new Int32Array(triangleTotal).fill(-1);
   const lo = [0, 0, 0], hi = [0, 0, 0];
+  // Sharing a cell is not being near: a cell is six times the tolerance across,
+  // and small parts put hundreds of triangles in one. Two boxes further apart
+  // than the tolerance cannot hold triangles that meet, and comparing them is a
+  // small fraction of the cost of the twelve tests that would say so.
+  const triBox = new Float64Array(triangleTotal * 6);
+  for (let t = 0; t < triangleTotal; t++) {
+    const a = tri[t * 3], b = tri[t * 3 + 1], c = tri[t * 3 + 2], o = t * 6;
+    triBox[o] = Math.min(vx[a], vx[b], vx[c]); triBox[o + 3] = Math.max(vx[a], vx[b], vx[c]);
+    triBox[o + 1] = Math.min(vy[a], vy[b], vy[c]); triBox[o + 4] = Math.max(vy[a], vy[b], vy[c]);
+    triBox[o + 2] = Math.min(vz[a], vz[b], vz[c]); triBox[o + 5] = Math.max(vz[a], vz[b], vz[c]);
+  }
 
   for (let ta = 0; ta < triangleTotal; ta += stride) {
     const owner = tOwner[ta];
@@ -193,6 +213,10 @@ export function analyseConnectivity(
             stamp[tb] = ta;
             const other = tOwner[tb];
             if (other === owner || find(other) === root) continue;
+            const o = tb * 6;
+            if (triBox[o] > hi[0] || triBox[o + 3] < lo[0]
+              || triBox[o + 1] > hi[1] || triBox[o + 4] < lo[1]
+              || triBox[o + 2] > hi[2] || triBox[o + 5] < lo[2]) continue;
             if (trianglesMeet(vx, vy, vz, tri, ta, tb, tol2)) {
               union(owner, other);
               break;
@@ -210,11 +234,19 @@ export function analyseConnectivity(
     let merged = false;
     for (let i = 0; i < n; i++) {
       if (size[find(i)] !== 1) continue;
-      const probe = vertexOf(i, vx, vy, vz, vOwner);
-      if (!probe) continue;
+      if (vStart[i] === vStart[i + 1]) continue;
+      const v = vStart[i];
+      const probe: [number, number, number] = [vx[v], vy[v], vz[v]];
       for (let j = 0; j < n; j++) {
+        // Outside its box is outside the part, and that is not only the quick
+        // answer: a solder fillet is open where it meets the metal, so a ray can
+        // cross one far off an odd number of times and read as inside it.
+        const o = j * 6;
+        if (probe[0] < boxes[o] || probe[0] > boxes[o + 3]
+          || probe[1] < boxes[o + 1] || probe[1] > boxes[o + 4]
+          || probe[2] < boxes[o + 2] || probe[2] > boxes[o + 5]) continue;
         if (find(j) === find(i)) continue;
-        if (containsPoint(vx, vy, vz, tri, tOwner, triangleTotal, j, probe)) {
+        if (containsPoint(vx, vy, vz, tri, tStart[j], tStart[j + 1], probe)) {
           union(i, j);
           merged = true;
           break;
@@ -303,35 +335,39 @@ function pointTriangleDistance2(
   return qx * qx + qy * qy + qz * qz;
 }
 
-/** First world-space vertex belonging to a placement, as a containment probe. */
-function vertexOf(
-  placement: number,
-  vx: Float64Array, vy: Float64Array, vz: Float64Array, vOwner: Int32Array,
-): [number, number, number] | null {
-  for (let v = 0; v < vOwner.length; v++) {
-    if (vOwner[v] === placement) return [vx[v], vy[v], vz[v]];
+/** The box round a run of vertices, as min then max. Round none it is inside out, and holds nothing. */
+function boundsOf(
+  vx: Float64Array, vy: Float64Array, vz: Float64Array,
+  from: number, end: number, out: Float64Array, at: number,
+) {
+  out.fill(Infinity, at, at + 3);
+  out.fill(-Infinity, at + 3, at + 6);
+  for (let v = from; v < end; v++) {
+    out[at] = Math.min(out[at], vx[v]); out[at + 3] = Math.max(out[at + 3], vx[v]);
+    out[at + 1] = Math.min(out[at + 1], vy[v]); out[at + 4] = Math.max(out[at + 4], vy[v]);
+    out[at + 2] = Math.min(out[at + 2], vz[v]); out[at + 5] = Math.max(out[at + 5], vz[v]);
   }
-  return null;
 }
 
 /**
- * Is the point inside placement `j`? Parity of the crossings along a fixed ray.
+ * Is the point inside the placement whose triangles run `from` to `end`? Parity
+ * of the crossings along a fixed ray.
  *
- * Only ever asked about placements that nothing has touched, so brute force over
- * that one placement's triangles is affordable and there is no structure to keep
- * in step. The ray is nudged off the axes so it is unlikely to graze an edge,
- * which is the only way parity counting goes wrong on a closed mesh — and every
- * mesh here is checked closed by the validator.
+ * Only ever asked about placements that nothing has touched, and only of one
+ * whose box holds the point, so brute force over that one placement's triangles
+ * is affordable and there is no structure to keep in step. The ray is nudged off
+ * the axes so it is unlikely to graze an edge, which is the only way parity
+ * counting goes wrong on a closed mesh. The one open mesh here is the solder
+ * fillet, which is why the box is asked first.
  */
 function containsPoint(
   vx: Float64Array, vy: Float64Array, vz: Float64Array,
-  tri: Int32Array, tOwner: Int32Array, triangleTotal: number,
-  j: number, p: [number, number, number],
+  tri: Int32Array, from: number, end: number,
+  p: [number, number, number],
 ): boolean {
   const dir: [number, number, number] = [0.7071, 0.5773, 0.4082];
   let crossings = 0;
-  for (let t = 0; t < triangleTotal; t++) {
-    if (tOwner[t] !== j) continue;
+  for (let t = from; t < end; t++) {
     const a = tri[t * 3], b = tri[t * 3 + 1], c = tri[t * 3 + 2];
     if (rayHitsTriangle(
       p, dir,

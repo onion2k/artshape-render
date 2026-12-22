@@ -119,6 +119,71 @@ describe('analyseConnectivity: containment', () => {
     expect(r.bodies).toBe(1);
     expect(r.floating).toBe(0);
   });
+
+  it('a part is not inside an open surface it stands clear of', () => {
+    // A solder fillet is open where it meets the metal, so a ray from a part
+    // across the piece can cross it once and read as inside. A blossom's petal
+    // was joined to a speck of solder six millimetres away by that.
+    const sheet = new MeshBuilder();
+    for (const [x, y, z] of [[10, -20, -20], [10, 20, -20], [10, 20, 20], [10, -20, 20]]) sheet.vertex(x, y, z, 1, 0, 0, 0, 0);
+    sheet.triangle(0, 1, 2);
+    sheet.triangle(0, 2, 3);
+    const r = analyseConnectivity({ placements: [placed(cube(2)), placed(sheet.build())] });
+    expect(r.bodies).toBe(2);
+    expect(r.floating).toBe(2);
+  });
+
+  it('a part with no geometry holds nothing and is held by nothing, wherever it falls in the list', () => {
+    const empty = new MeshBuilder().build();
+    const r = analyseConnectivity({
+      placements: [placed(empty), placed(cube(10)), placed(empty), placed(cube(2)), placed(empty)],
+    });
+    expect(r.bodyOf[3]).toBe(r.bodyOf[1]);
+    expect(r.bodies).toBe(4);
+    expect(r.floatingPlacements).toEqual([0, 2, 4]);
+  });
+});
+
+describe('analyseConnectivity: what it costs', () => {
+  /** A closed ball of `rings` by twice as many sides: enough triangles for a cost to show. */
+  function ball(radius: number, rings: number) {
+    const mb = new MeshBuilder();
+    const sides = rings * 2;
+    const index = (r: number, s: number) => (r === 0 ? 0 : r === rings ? 1 : 2 + (r - 1) * sides + (s % sides));
+    mb.vertex(0, 0, radius, 0, 0, 1, 0, 0);
+    mb.vertex(0, 0, -radius, 0, 0, -1, 0, 0);
+    for (let r = 1; r < rings; r++) for (let s = 0; s < sides; s++) {
+      const a = (r / rings) * Math.PI, b = (s / sides) * Math.PI * 2;
+      const n = [Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)];
+      mb.vertex(n[0] * radius, n[1] * radius, n[2] * radius, n[0], n[1], n[2], 0, 0);
+    }
+    for (let r = 0; r < rings; r++) for (let s = 0; s < sides; s++) {
+      if (r > 0) mb.triangle(index(r, s), index(r + 1, s), index(r, s + 1));
+      if (r < rings - 1) mb.triangle(index(r, s + 1), index(r + 1, s), index(r + 1, s + 1));
+    }
+    return mb.build();
+  }
+
+  /** `count` of a mesh on a square lattice of the given pitch. */
+  const lattice = (mesh: ReturnType<typeof cube>, count: number, pitch: number): PlacedMeshes => {
+    const side = Math.ceil(Math.sqrt(count));
+    return { placements: Array.from({ length: count }, (_, i) => placed(mesh, translation([(i % side) * pitch, Math.floor(i / side) * pitch, 0]))) };
+  };
+
+  // The limit stands well clear of both sides: on the machine these were written
+  // on, 0.1 s and 0.4 s now, and 7.7 s and 6.0 s before either was looked at. A
+  // runner several times slower still passes, and either cost put back does not.
+  it('parts standing apart are not each looked for among every triangle of the piece', () => {
+    const r = analyseConnectivity(lattice(ball(1, 16), 196, 5));
+    expect(r.bodies).toBe(196);
+    expect(r.ms).toBeLessThan(3000);
+  });
+
+  it('parts close but clear of each other are told apart without measuring every pair of triangles', () => {
+    const r = analyseConnectivity(lattice(ball(0.5, 24), 36, 1.12));
+    expect(r.bodies).toBe(36);
+    expect(r.ms).toBeLessThan(3000);
+  });
 });
 
 describe('analyseConnectivity: bodyOf and floatingPlacements', () => {
