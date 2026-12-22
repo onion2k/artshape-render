@@ -20,6 +20,7 @@
  * post chain's scene target, so bloom and the film pass follow as they do
  * for a raster frame.
  */
+import { TRACE_BAND } from './calibrate';
 import { shader, type Gpu } from '../gpu/context';
 import { COMMON, CUSHION_FIELD, FRAME_STRUCT, GROUND_STRUCT, MATERIAL_FIELDS, MATERIAL_STRUCT, TABLE_SURFACES } from './shaders';
 import type { TracedScene } from './bvh';
@@ -1010,6 +1011,15 @@ export interface TraceCamera {
   shift: [number, number];
 }
 
+/**
+ * The most bands one frame may take, however many pixels it is told it may
+ * trace: a slot of the uniform is kept for each, made once.
+ */
+export const MAX_BANDS = 32;
+/** A slot's stride, in bytes: the least a uniform's offset may be a multiple of. */
+const PARAMS_STRIDE = 256;
+const PARAMS_SIZE = 128;
+
 export class PathTracer {
   // assigned when it compiles, off the main thread; no sample is taken before `compiled`
   private pipeline!: GPUComputePipeline;
@@ -1023,8 +1033,8 @@ export class PathTracer {
   private output: GPUTexture | null = null;
   /** The next row a dispatch starts at; 0 means a sample is about to begin. */
   private cursor = 0;
-  /** Pixels a dispatch is allowed: about a frame's worth of tracing on a modest GPU. */
-  bandBudget = 1_500_000;
+  /** Pixels a dispatch is allowed, and all a frame takes unless it is given more: about a frame's worth of tracing on a modest GPU. */
+  bandBudget = TRACE_BAND;
   /** Samples taken into the current accumulation. */
   samples = 0;
   /** Where the accumulation stops. */
@@ -1079,7 +1089,7 @@ export class PathTracer {
       layout: device.createPipelineLayout({ bindGroupLayouts: [frameLayout, this.materialLayout, this.layout] }),
       compute: { module, entryPoint: 'main' },
     }).then((p) => { this.pipeline = p; this.compiled = true; }, (err) => console.error('path tracer failed to compile:', err));
-    this.params = device.createBuffer({ label: 'trace params', size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.params = device.createBuffer({ label: 'trace params', size: PARAMS_STRIDE * MAX_BANDS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.skyTexture = device.createTexture({ label: 'sky cdf', size: [1, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   }
 
@@ -1152,18 +1162,38 @@ export class PathTracer {
   }
 
   /**
-   * Trace the next band of the current sample into the accumulation and
-   * write its mean to the output. A band is as many rows as the budget
-   * allows; a small frame is one band, a large one several, so a frame
-   * never waits on more tracing than a frame's worth.
+   * Trace on from where the last frame stopped, and write the mean to the
+   * output. A band is as many rows as the budget allows; a small frame is
+   * one band, a large one several. One band is taken unless `pixels` says
+   * how many the frame may trace, and then as many as come to that, on into
+   * the next sample and the one after: a sample is the same sample whichever
+   * frame it lands in. Returns the pixels traced.
    */
-  sample(encoder: GPUCommandEncoder, frameBind: GPUBindGroup, materialBind: GPUBindGroup, camera: TraceCamera, groundOn: boolean) {
-    if (!this.output || !this.groundBuffer || !this.cushionView || !this.accum.length || this.done) return;
+  sample(encoder: GPUCommandEncoder, frameBind: GPUBindGroup, materialBind: GPUBindGroup, camera: TraceCamera, groundOn: boolean, pixels: number | null = null): number {
+    // a number that is none, or no more than nothing, is one band as null is
+    const asked = pixels !== null && pixels > 0 ? pixels : 0;
+    let traced = 0;
+    for (let slot = 0; slot < MAX_BANDS && (slot === 0 || traced < asked); slot++) {
+      const room = asked ? Math.min(this.bandBudget, asked - traced) : this.bandBudget;
+      const band = this.band(encoder, frameBind, materialBind, camera, groundOn, room, slot);
+      if (!band) break;
+      traced += band;
+    }
+    return traced;
+  }
+
+  /**
+   * One band of the current sample, of about `room` pixels. Each band of a
+   * frame has a slot of the uniform to itself: the queue makes every write
+   * before it runs the encoder, so bands sharing one would all be the last.
+   */
+  private band(encoder: GPUCommandEncoder, frameBind: GPUBindGroup, materialBind: GPUBindGroup, camera: TraceCamera, groundOn: boolean, room: number, slot: number): number {
+    if (!this.output || !this.groundBuffer || !this.cushionView || !this.accum.length || this.done) return 0;
     const { device } = this.ctx;
     const read = this.accum[0], write = this.accum[1];
-    const rows = Math.max(8, Math.min(this.height - this.cursor, Math.ceil(this.bandBudget / this.width / 8) * 8));
+    const rows = Math.max(8, Math.min(this.height - this.cursor, Math.ceil(room / this.width / 8) * 8));
     const pixelAngle = 2 * camera.tanHalf / this.height;
-    const p = new ArrayBuffer(128);
+    const p = new ArrayBuffer(PARAMS_SIZE);
     const f = new Float32Array(p), u = new Uint32Array(p);
     f.set(camera.origin, 0); u[3] = this.samples;
     f.set(camera.forward, 4); f[7] = camera.tanHalf;
@@ -1174,11 +1204,12 @@ export class PathTracer {
     f[24] = camera.shift[0]; f[25] = camera.shift[1];
     u[26] = this.cursor; f[27] = 0.02 / this.mmPerUnit;
     u[28] = this.skyCount; u[29] = this.skySize; u[30] = Math.max(this.gemBounces, this.bounces);
-    device.queue.writeBuffer(this.params, 0, p);
+    const offset = slot * PARAMS_STRIDE;
+    device.queue.writeBuffer(this.params, offset, p);
     const bind = device.createBindGroup({
       label: 'trace scene', layout: this.layout,
       entries: [
-        { binding: 0, resource: { buffer: this.params } },
+        { binding: 0, resource: { buffer: this.params, offset, size: PARAMS_SIZE } },
         ...this.sceneBuffers.map((b, i) => ({ binding: i + 1, resource: { buffer: b } })),
         { binding: 7, resource: { buffer: this.groundBuffer } },
         { binding: 8, resource: read.createView() },
@@ -1202,6 +1233,7 @@ export class PathTracer {
     );
     this.cursor += bandRows;
     if (this.cursor >= this.height) { this.cursor = 0; this.samples++; }
+    return bandRows * this.width;
   }
 
   dispose() {

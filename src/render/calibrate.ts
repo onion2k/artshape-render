@@ -227,6 +227,162 @@ export class Ladder {
   }
 }
 
+/** What a view at rest is drawn at: the ladder's place in it, where the ladder is for a view that moves. */
+export interface Stand {
+  /** The internal scale, 1 being every pixel the quality and the page allow. */
+  scale: number;
+  /** Whether it is supersampled. */
+  supersample: boolean;
+  /** Whether every rung of the ladder is given back for it, or it goes without what a moving frame goes without. */
+  whole: boolean;
+}
+
+/**
+ * The view at rest: when it is, and what one frame of it may be drawn at.
+ *
+ * The ladder finds what a machine can draw sixty times a second. A view that
+ * is still is drawn once, and has a quarter of a second to be; held to the
+ * ladder it stayed as soft as the last orbit left it, or the last bake, whose
+ * frames were timed as if they were the piece's own. So once nothing has
+ * stirred for a moment the frame is drawn as well as that quarter second
+ * allows: whole and supersampled, or whole without, or as large as fits, and
+ * never softer than it moves.
+ *
+ * What a frame costs is learned from the ones drawn at rest, and is guessed
+ * from the machine's verdict before the first. One that ran over is not taken
+ * back, since it is drawn and paid for: the next is smaller.
+ */
+export class Rest {
+  /** Milliseconds nothing must have stirred for: long enough that a hand between two turns of the wheel is not made to wait on a large frame. */
+  static readonly AFTER = 150;
+  /**
+   * What a cost learned earlier is worth beside the latest, which it is held
+   * to at the least: a frame that looks a little cheaper without the
+   * supersample does not bring it back, only to be found dearer with it, and
+   * a view that is truly cheap has it back within a few.
+   */
+  static readonly FADE = 0.85;
+  /** And the most it is worth, in the latest's own: past this it was a moment when something else had the GPU, and not the piece. */
+  static readonly DOUBT = 1.35;
+
+  resting = false;
+  private stirredAt = -Infinity;
+  /** Milliseconds a megapixel, learned: of a frame with everything given back, and of one without what the ladder has taken. */
+  private whole: number | null = null;
+  private cut: number | null = null;
+
+  /** Something moved, or changed, or is still being baked. Returns whether the view was at rest until now. */
+  stir(now: number): boolean {
+    this.stirredAt = now;
+    const was = this.resting;
+    this.resting = false;
+    return was;
+  }
+  /** Whether the view has been still for long enough to be drawn at rest, and is not yet. */
+  due(now: number): boolean { return !this.resting && now - this.stirredAt >= Rest.AFTER; }
+  settle() { this.resting = true; }
+
+  /** A frame at rest took `ms` over `mpx` million pixels, whole or not. */
+  learn(ms: number, mpx: number, whole: boolean) {
+    if (!(ms > 0) || !(mpx > 0)) return;
+    const cost = ms / mpx;
+    const was = (this.whole ?? 0) * Rest.FADE;
+    if (whole) this.whole = Math.max(cost, Math.min(was, cost * Rest.DOUBT));
+    else {
+      this.cut = cost;
+      // a cut-down frame is never dearer than a whole one, so what it cost is
+      // the least the whole one can: a slow machine is not tried again and
+      // again with a frame it cannot draw
+      if (this.whole !== null) this.whole = Math.max(cost, was);
+    }
+  }
+  /** Another piece, or another quality: what the last one cost says nothing of it. */
+  forget() { this.whole = null; this.cut = null; }
+
+  /**
+   * What to stand at: `mpx` million pixels at full scale, supersampled if it
+   * `mayOversample`, on a machine measured at `verdict` ms/Mpx if it has been,
+   * whose moving frames are at `scale`, in `budget` milliseconds.
+   */
+  stand(mpx: number, mayOversample: boolean, verdict: number | null, work: { scale: number; budget: number }): Stand {
+    const cost = this.whole ?? this.cut ?? verdict;
+    if (cost !== null) {
+      if (mayOversample && cost * mpx * 4 <= work.budget) return { scale: 1, supersample: true, whole: true };
+      if (cost * mpx <= work.budget) return { scale: 1, supersample: false, whole: true };
+    }
+    const cut = this.cut ?? cost;
+    const fits = cut === null ? work.scale : Math.sqrt(work.budget / (cut * mpx));
+    return { scale: Math.min(1, Math.max(work.scale, fits)), supersample: false, whole: false };
+  }
+}
+
+/** Pixels one dispatch of the tracer takes, and all a frame of it does unless it is given more. */
+export const TRACE_BAND = 1_500_000;
+
+/**
+ * How much of a still view to trace in a frame: one band to begin with, which
+ * is all it ever was, then more for as long as the GPU keeps up.
+ *
+ * It is found by trying, since a frame's time does not say how much more would
+ * fit. A GPU with little to do runs slower to save power: on an M4 Pro one band
+ * and two bands a frame both came back in about a tick, at a third and at two
+ * thirds of what it could do, and scaled from that time the trace came down
+ * instead of up. What does say it is a frame coming back late, which happens
+ * all at once when there is more than fits and the frames queue behind each
+ * other. So it is raised while they are on time, and brought down when one is
+ * not, to a little under what was too much.
+ */
+export class TracePace {
+  /** What a raise multiplies by, after so many frames on time in a row. */
+  static readonly RAISE = 1.3;
+  static readonly RAISE_AFTER = 3;
+  /** What is kept of an amount that was late: enough off that the frames queued behind it are worked through. */
+  static readonly DROP = 0.75;
+  /** How near what was too much it may go again. */
+  static readonly UNDER = 0.9;
+  /** Frames on time before what was too much is thought a little less so: whatever else had the GPU may be done with it. */
+  static readonly FORGET_AFTER = 120;
+
+  /** Pixels the next frame may trace, for `Renderer.tracePixels`; null for one band. */
+  pixels: number | null = null;
+  private tooMuch = Infinity;
+  private onTime = 0;
+  private sinceLate = 0;
+  /** How late the last late frame was, until one is on time again. */
+  private lateBy = 0;
+
+  reset() { this.pixels = null; this.tooMuch = Infinity; this.onTime = 0; this.sinceLate = 0; this.lateBy = 0; }
+
+  /** How long a frame may take to come back before it is late: as long as the ladder gives a frame of a run. */
+  static late(tickMs: number) { return tickMs * 1.5 + 6; }
+
+  /** A frame that traced `traced` pixels came back after `ms`, in a picture whose one band is `band`. */
+  timed(ms: number, traced: number, tickMs: number, band: number) {
+    if (!(ms > 0) || !(traced > 0)) return;
+    if (ms > TracePace.late(tickMs)) {
+      // less late than the last: it only waited for the queue that one was
+      // brought down for, and says nothing against the amount it carried
+      const draining = ms < this.lateBy;
+      this.lateBy = ms;
+      if (draining) return;
+      this.onTime = this.sinceLate = 0;
+      // late at one band, it was not made so by anything added
+      if (this.pixels === null) return;
+      this.tooMuch = Math.min(this.tooMuch, traced);
+      this.take(traced * TracePace.DROP, band);
+      return;
+    }
+    this.lateBy = 0;
+    if (++this.sinceLate >= TracePace.FORGET_AFTER) { this.sinceLate = 0; this.tooMuch *= TracePace.RAISE; }
+    if (++this.onTime < TracePace.RAISE_AFTER) return;
+    this.onTime = 0;
+    // what it did take, where it was let take less than it was asked
+    const now = Math.min(this.pixels ?? band, Math.max(traced, band));
+    this.take(Math.max(now, Math.min(now * TracePace.RAISE, this.tooMuch * TracePace.UNDER)), band);
+  }
+  private take(pixels: number, band: number) { this.pixels = pixels > band ? pixels : null; }
+}
+
 /**
  * How far this machine is from the one the budgets were chosen on, from
  * the verdict: 1 is the desktop (the Mac mini measures 6–17 ms/Mpx across

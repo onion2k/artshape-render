@@ -94,6 +94,25 @@ viewer.setInstanced(groupByMesh(sketch!.assembly));
 viewer.frameBounds(sketch!.assembly.bounds());
 ```
 
+Three things a page for looking at one still thing will want, each asked
+for, since each changes how a page that has the viewer already runs or looks:
+
+```ts
+const viewer = await Viewer.create(stage, onLost, { sharpAtRest: true, fillTrace: true });
+viewer.setFilm({ grainOn: 'picture' });
+```
+
+- **`sharpAtRest`** draws a view that has come to rest as well as a quarter
+  of a second allows: every pixel, the supersample in final, and every rung
+  given back. Without it a still view is as soft as its last orbit or its last
+  bake left the ladder.
+- **`fillTrace`** traces as much of a still view a frame as the GPU keeps up
+  with, rather than one band. The samples are the same ones, to the bit
+  (`Renderer.tracePixels`, for a page that paces itself).
+- **`grainOn: 'picture'`** lays the film's grain on the finished picture, even
+  from shadow to middle. Laid on the light, as it is unless asked, it is
+  strongest in the dark and lifts a black page.
+
 Or drive the renderer directly with your own meshes and no language at
 all: `render/renderer` takes instance groups of positions, normals and
 matrices, and `mmPerUnit` converts if millimetres are not your unit.
@@ -864,8 +883,8 @@ that leaks a line into them is caught.
 
 ## Checking it
 
-    npm test          1,434 tests, node
-    npm run test:gpu  543 tests, headless Chrome with a real device
+    npm test          1,454 tests, node
+    npm run test:gpu  573 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 

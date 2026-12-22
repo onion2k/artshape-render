@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FULL_BUDGETS, Ladder, RUNGS, economyAt, SLOW_MS_PER_MPX, TIERS, VERDICT_TTL, budgetsFor, median, slownessOf, startingScale, tierFor, verdicts } from '../calibrate';
+import {
+  FULL_BUDGETS, Ladder, RUNGS, economyAt, SLOW_MS_PER_MPX, TIERS, VERDICT_TTL, budgetsFor, median, slownessOf, startingScale, tierFor, verdicts, Rest, TracePace, TRACE_BAND,
+} from '../calibrate';
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>();
@@ -246,5 +248,224 @@ describe('budgets', () => {
     // and sizes are powers of two on the way down
     expect(budgetsFor(2).probeSize).toBe(128);
     expect(budgetsFor(2).occlusionDepth.full).toBe(1024);
+  });
+});
+
+describe('the view at rest', () => {
+  const BUDGET = 250;
+  const work = (scale: number) => ({ scale, budget: BUDGET });
+
+  it('is settled a moment after the last thing that stirred it, and not before', () => {
+    const rest = new Rest();
+    rest.stir(1000);
+    expect(rest.due(1000 + Rest.AFTER - 1)).toBe(false);
+    expect(rest.due(1000 + Rest.AFTER)).toBe(true);
+    // stirred again meanwhile, it waits again from there
+    rest.stir(1100);
+    expect(rest.due(1000 + Rest.AFTER)).toBe(false);
+    rest.settle();
+    expect(rest.resting).toBe(true);
+    expect(rest.due(5000)).toBe(false);
+    // and says, once, that it was resting and is not
+    expect(rest.stir(5000)).toBe(true);
+    expect(rest.stir(5001)).toBe(false);
+    expect(rest.resting).toBe(false);
+  });
+
+  it('stands at full with the supersample where that fits, whatever the ladder is at', () => {
+    const rest = new Rest();
+    // ten milliseconds a megapixel over a 3.26 Mpx screen: 130 ms supersampled
+    expect(rest.stand(3.26, true, 10, work(0.35))).toEqual({ scale: 1, supersample: true, whole: true });
+    // draft and a trace have no supersample to give
+    expect(rest.stand(3.26, false, 10, work(0.35))).toEqual({ scale: 1, supersample: false, whole: true });
+  });
+
+  it('gives the supersample up before it gives up a pixel', () => {
+    const rest = new Rest();
+    // 24 ms/Mpx: 313 ms supersampled and 78 without
+    expect(rest.stand(3.26, true, 24, work(0.35))).toEqual({ scale: 1, supersample: false, whole: true });
+  });
+
+  it('on a machine that cannot draw it whole, stands at the largest scale that fits, and never softer than it moves', () => {
+    const rest = new Rest();
+    const slow = rest.stand(3.26, true, 200, work(0.35));
+    expect(slow.whole).toBe(false);
+    expect(slow.supersample).toBe(false);
+    expect(slow.scale).toBeCloseTo(Math.sqrt(BUDGET / (200 * 3.26)), 6);
+    expect(rest.stand(3.26, true, 3000, work(0.35)).scale).toBe(0.35);
+    expect(rest.stand(3.26, true, 3000, work(0.8)).scale).toBe(0.8);
+  });
+
+  it('on a machine nothing is known of, starts where it moves and climbs from what that took', () => {
+    const rest = new Rest();
+    expect(rest.stand(3.26, true, null, work(0.5))).toEqual({ scale: 0.5, supersample: false, whole: false });
+    rest.learn(12, 0.8, false);
+    expect(rest.stand(3.26, true, null, work(0.5))).toEqual({ scale: 1, supersample: true, whole: true });
+  });
+
+  it('goes by what a frame at rest took over what the machine was measured at', () => {
+    const rest = new Rest();
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(true);
+    // the piece turned out to cost more than twice the verdict
+    rest.learn(312, 13.04, true);
+    expect(rest.stand(3.26, true, 10, work(1))).toEqual({ scale: 1, supersample: false, whole: true });
+  });
+
+  it('does not go back and forth over a cost near the edge, and does try again when it has fallen well away', () => {
+    const rest = new Rest();
+    rest.learn(312, 13.04, true); // 23.9 ms/Mpx
+    // a frame without the supersample looks a little cheaper: not enough to climb on
+    rest.learn(60, 3.26, true); // 18.4
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(false);
+    // and a view that is cheap, time after time, gets it back
+    for (let i = 0; i < 4; i++) rest.learn(30, 3.26, true);
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(true);
+  });
+
+  it('makes one more frame of a moment when something else had the GPU, not a dozen', () => {
+    const rest = new Rest();
+    rest.learn(72, 13.04, true);
+    rest.learn(900, 13.04, true); // twelve times what it takes
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(false);
+    // the next at rest, without the supersample, is as quick as ever: there was nothing wrong
+    rest.learn(18, 3.26, true);
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(true);
+  });
+
+  it('never climbs to a whole frame on a machine whose cut-down one is too slow for it, however long it waits', () => {
+    const rest = new Rest();
+    rest.learn(9000, 3.26, true);
+    for (let i = 0; i < 200; i++) rest.learn(1100, 0.4, false); // 2750 ms/Mpx, a software renderer
+    expect(rest.stand(3.26, true, 10, work(0.35)).whole).toBe(false);
+  });
+
+  it('forgets a piece when the piece is changed', () => {
+    const rest = new Rest();
+    rest.learn(312, 13.04, true);
+    rest.forget();
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(true);
+  });
+
+  it('makes nothing of a time or a size that is none', () => {
+    const rest = new Rest();
+    for (const [ms, mpx] of [[NaN, 1], [0, 1], [5, 0], [-1, 1], [5, NaN]]) rest.learn(ms, mpx, true);
+    expect(rest.stand(3.26, true, 10, work(1)).supersample).toBe(true);
+    // a pane with no size yet is not a reason to divide by it
+    expect(rest.stand(0, true, 10, work(0.5)).scale).toBe(1);
+  });
+});
+
+describe('the pace of a trace', () => {
+  const TICK = 16.7;
+  /**
+   * A GPU as the M4 Pro was measured: with room to spare it slows its clock and
+   * a frame comes back after about a tick whatever was in it; past what it can
+   * do, each frame waits for what the last ones left over. The pace hears of a
+   * frame only when it has come back, and nothing is sent while one is overdue,
+   * as the viewer has it. Returns what each tick traced, and the longest a
+   * frame took to come back.
+   */
+  function run(pace: TracePace, room: number, band: number, ticks: number, half = 0.9) {
+    const traced: number[] = [];
+    let backlog = 0, worst = 0;
+    let out: { at: number; ms: number; pixels: number } | null = null;
+    for (let t = 0; t < ticks; t++) {
+      if (out && t * TICK >= out.at) { pace.timed(out.ms, out.pixels, TICK, band); out = null; }
+      const held: boolean = out !== null && pace.pixels !== null && t * TICK - (out.at - out.ms) > TracePace.late(TICK);
+      const pixels: number = held ? 0 : pace.pixels ?? band;
+      backlog = Math.max(0, backlog + pixels - room);
+      const ms = TICK * half + 2 + (backlog / room) * TICK;
+      worst = Math.max(worst, ms);
+      if (!out && !held) out = { at: t * TICK + ms, ms, pixels };
+      traced.push(pixels);
+    }
+    return { traced, worst, mean: (from: number) => traced.slice(from).reduce((a, b) => a + b, 0) / (ticks - from) };
+  }
+
+  it('starts at one band, and comes to most of what the machine can do within a second', () => {
+    const pace = new TracePace();
+    expect(pace.pixels).toBeNull();
+    // the ring: 226 million pixels a second, 3.77 a tick
+    const got = run(pace, 3.77e6, TRACE_BAND, 600);
+    expect(got.traced[0]).toBe(TRACE_BAND);
+    expect(got.mean(60)).toBeGreaterThan(3.77e6 * 0.8);
+    expect(got.mean(60)).toBeLessThan(3.77e6);
+  });
+
+  it('is not fooled by a machine that takes a tick over whatever it is given', () => {
+    // chess, whose frames came back in just over a tick at one band as at two: scaled from that, it stayed at one
+    const got = run(new TracePace(), 3.1e6, TRACE_BAND, 600, 1.2);
+    expect(got.mean(60)).toBeGreaterThan(3.1e6 * 0.8);
+  });
+
+  it('never leaves the frames queueing for long', () => {
+    for (const room of [1.6e6, 2.2e6, 3.1e6, 3.77e6, 9e6]) {
+      const pace = new TracePace();
+      run(pace, room, TRACE_BAND, 120);
+      // found, it is kept to: a retry now and then, noticed within a few ticks, and never far behind
+      const got = run(pace, room, TRACE_BAND, 1200);
+      expect(got.worst).toBeLessThan(TICK * 6);
+      expect(got.traced.filter((p) => p > room).length).toBeLessThan(1200 * 0.15);
+    }
+  });
+
+  it('stays at the one band it always took on a machine that has no room for more', () => {
+    const pace = new TracePace();
+    for (const p of run(pace, TRACE_BAND / 8, TRACE_BAND, 60).traced.slice(20)) expect(p).toBe(TRACE_BAND);
+    expect(pace.pixels).toBeNull();
+  });
+
+  it('comes down at once for a frame that is late, and not back to what made it so', () => {
+    const pace = new TracePace();
+    run(pace, 9e6, TRACE_BAND, 200);
+    const was = pace.pixels!;
+    pace.timed(80, was, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeCloseTo(was * TracePace.DROP);
+    // the next was already queued behind it, and is not held against the less it carried
+    pace.timed(50, pace.pixels!, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeCloseTo(was * TracePace.DROP);
+    // but one that is later still is
+    pace.timed(70, pace.pixels!, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeCloseTo(was * TracePace.DROP ** 2);
+    pace.reset();
+    pace.pixels = was;
+    pace.timed(80, was, TICK, TRACE_BAND);
+    for (let i = 0; i < 100; i++) pace.timed(17, pace.pixels!, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeLessThanOrEqual(was * TracePace.UNDER + 1);
+    // and in time it is let try again
+    for (let i = 0; i < 400; i++) pace.timed(17, pace.pixels!, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeGreaterThan(was);
+  });
+
+  it('makes no ceiling of a frame that was late at one band, which nothing was added to', () => {
+    // the first frames after a piece is changed: whatever is left of building it is on the GPU too
+    const pace = new TracePace();
+    for (const ms of [185, 42, 33, 37]) pace.timed(ms, TRACE_BAND, TICK, TRACE_BAND);
+    expect(pace.pixels).toBeNull();
+    expect(run(pace, 3.77e6, TRACE_BAND, 120).mean(60)).toBeGreaterThan(3.77e6 * 0.75);
+  });
+
+  it('takes several samples a frame in a window whose whole picture is less than a band', () => {
+    const picture = 240_000;
+    const got = run(new TracePace(), 2.3e6, picture, 600);
+    expect(got.traced[0]).toBe(picture);
+    expect(got.mean(120)).toBeGreaterThan(picture * 7);
+  });
+
+  it('asks for little more than a frame was let take, where the bands a frame may have run out first', () => {
+    const pace = new TracePace();
+    for (let i = 0; i < 600; i++) pace.timed(10, Math.min(pace.pixels ?? 9000, 32 * 9000), TICK, 9000);
+    expect(pace.pixels).toBeLessThanOrEqual(32 * 9000 * TracePace.RAISE);
+  });
+
+  it('starts again at one band, and makes nothing of a time that is none', () => {
+    const pace = new TracePace();
+    run(pace, 3.77e6, TRACE_BAND, 60);
+    const was = pace.pixels;
+    for (const ms of [0, -1, NaN]) pace.timed(ms, TRACE_BAND, TICK, TRACE_BAND);
+    pace.timed(5, 0, TICK, TRACE_BAND);
+    expect(pace.pixels).toBe(was);
+    pace.reset();
+    expect(pace.pixels).toBeNull();
   });
 });

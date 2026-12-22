@@ -488,6 +488,17 @@ export class Renderer {
    * of which nothing is dirty, though the next will mark a frame due.
    */
   get pending() { return this.dirty || this.moving || this.fullBakeDue > 0 || this.baking > 0; }
+  /**
+   * Whether a bake is queued, due or landing, so that the frames drawn now
+   * are on the way to the picture and not yet it: the occlusion, its full
+   * density once the changes have stopped, the probe, the sky round a moved
+   * sun. A frame drawn meanwhile carries some of that work, and its time
+   * says nothing of what the piece costs to draw.
+   */
+  get settling() {
+    return this.bakeQueued || this.fullBakeDue > 0 || this.baking > 0 || this.sunRebakeDue > 0
+      || (this.probeDirty && this.groups.length > 0 && this.occlusion !== null && this.probeBinds.length > 0);
+  }
   /** Occlusion bakes still landing; a superseded one counts until it stops at its next chunk. */
   private baking = 0;
   /** Pixels a frame is drawn at, supersampling included: what a frame's time is a cost per. */
@@ -1307,6 +1318,16 @@ export class Renderer {
   /** Samples the tracer has taken into the current view, for the panel to show. */
   get traceSamples() { return this.tracer?.samples ?? 0; }
   get traceLimit() { return this.tracer?.maxSamples ?? 0; }
+  /**
+   * Pixels a traced frame may take, over as many bands and samples as that
+   * is; null, as it is unless set, for one band. The picture is the same to
+   * the bit either way, and only arrives sooner: what it costs is the time
+   * the GPU spends on a frame, which only the caller can weigh, by timing
+   * frames against the screen's tick.
+   */
+  tracePixels: number | null = null;
+  /** Pixels the last frame traced; 0 where it was drawn in raster, or not drawn. */
+  tracedPixels = 0;
 
   private ensureTracer(): PathTracer | null {
     const mod = this.traceModule;
@@ -1371,7 +1392,7 @@ export class Renderer {
     return (this.sceneWorker = worker);
   }
 
-  /** One more sample of the still view, or nothing if the accumulation is complete. Returns whether a frame was drawn. */
+  /** More samples of the still view, as `tracePixels` allows, or nothing if the accumulation is complete. Returns whether a frame was drawn. */
   private traceFrameStep(encoder: GPUCommandEncoder, frame: Float32Array): boolean {
     const tracer = this.ensureTracer();
     // the module is still being fetched, or has just failed to: the raster
@@ -1395,13 +1416,13 @@ export class Renderer {
     const maxRadius = Math.max(6, Math.min(this.post.renderWidth, h) * 0.03);
     // the lens that blurs a point twice the focus distance away by the raster pass's circle
     const aperture = this.dof > 0 ? 2 * this.dof * maxRadius * 2 * focus * tanHalf / h : 0;
-    tracer.sample(encoder, this.frameBind, this.traceMaterialBind, {
+    this.tracedPixels = tracer.sample(encoder, this.frameBind, this.traceMaterialBind, {
       origin: [cam.position[0], cam.position[1], cam.position[2]],
       forward: [fwd[0] / len, fwd[1] / len, fwd[2] / len],
       right: cam.right as [number, number, number],
       up: cam.up as [number, number, number],
       tanHalf, aspect: cam.aspect, aperture, focus, shift: cam.shift,
-    }, !!this.occlusion);
+    }, !!this.occlusion, this.tracePixels);
     return true;
   }
 
@@ -1609,6 +1630,7 @@ export class Renderer {
    */
   render(target: () => GPUTextureView): boolean {
     const moving = this.moving;
+    this.tracedPixels = 0;
     this.camera.update();
     // nothing to draw with until every pipeline has compiled; the frame stays due
     if (!this.compiled || !this.frameBind) return false;

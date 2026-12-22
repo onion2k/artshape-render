@@ -19,7 +19,7 @@ import type { Box3, Vec3 } from '../geom/types';
 import type { EnvPreset } from './env';
 import type { Film } from './post';
 import { Renderer, type InstanceGroup, type Quality, type RendererOptions, type RigLight, type TableName } from './renderer';
-import { Ladder, RUNGS, median, slownessOf, startingScale, tierFor, verdicts, type Verdict } from './calibrate';
+import { Ladder, RUNGS, Rest, TRACE_BAND, TracePace, economyAt, median, slownessOf, startingScale, tierFor, verdicts, type Economy, type Stand, type Verdict } from './calibrate';
 
 export { MAX_RIG_LIGHTS, emitterSamples, tableNames } from './renderer';
 export type { InstanceGroup, Quality, RendererOptions, RigLight, TableName } from './renderer';
@@ -35,6 +35,26 @@ function startupLine(): string {
   const marks = performance.getEntriesByType('mark').filter((m) => /^(viewer|artshape|chess):/.test(m.name));
   if (!marks.length) return 'no marks';
   return marks.map((m) => `${m.name.replace(/^.*:/, '')} ${(m.startTime / 1000).toFixed(2)}s`).join(', ');
+}
+
+/** What a page may ask of the viewer, beside what it may ask of the renderer. */
+export interface ViewerOptions extends RendererOptions {
+  /**
+   * Draw a view that has come to rest as well as a quarter of a second
+   * allows, whatever the ladder has come down to for one that moves: every
+   * pixel, with the supersample in final, and every rung given back, where
+   * the machine can. The ladder is then not judged by the frames a bake is
+   * landing in, and final supersamples only at rest. Off, as it is unless
+   * asked for, a view stays as soft as its last orbit or its last bake left
+   * it until it is moved again.
+   */
+  sharpAtRest?: boolean;
+  /**
+   * Trace as much of a still view in a frame as the GPU keeps up with, found
+   * by trying, rather than one band. The picture is the same and comes
+   * sooner; the GPU is kept busy while it does. Off unless asked for.
+   */
+  fillTrace?: boolean;
 }
 
 export class Viewer {
@@ -64,6 +84,17 @@ export class Viewer {
    * climbs back. The user's render-scale slider and quality are the ceiling.
    */
   private ladder = new Ladder();
+  /** When the view is at rest and what a frame of it costs, where a page asked for `sharpAtRest`; null where it did not. */
+  private rest: Rest | null;
+  /** What the view at rest is being drawn at; null while it is not at rest. */
+  private stand: Stand | null = null;
+  /** When a frame was last drawn at rest, and what the last one timed took. */
+  private restFrameAt = 0;
+  private restMs = Infinity;
+  /** The stand the journal last wrote down. */
+  private notedStand = '';
+  /** How much to trace a frame, where a page asked for `fillTrace`; null where it did not. */
+  private tracePace: TracePace | null;
   /** The tessellation the ladder asks of the page, as a multiplier on its own: 1, or less. */
   onDetail: ((factor: number) => void) | null = null;
   private lastFrameAt = 0;
@@ -104,7 +135,7 @@ export class Viewer {
   /** While frames are being timed, the loop stands aside. */
   private calibrating = false;
 
-  static async create(host: HTMLElement, onLost?: (info: GPUDeviceLostInfo) => void, opts: RendererOptions = {}): Promise<Viewer> {
+  static async create(host: HTMLElement, onLost?: (info: GPUDeviceLostInfo) => void, opts: ViewerOptions = {}): Promise<Viewer> {
     const canvas = document.createElement('canvas');
     canvas.style.width = '100%';
     canvas.style.height = '100%';
@@ -119,11 +150,13 @@ export class Viewer {
     return viewer;
   }
 
-  private constructor(ctx: GpuContext, host: HTMLElement, opts: RendererOptions) {
+  private constructor(ctx: GpuContext, host: HTMLElement, opts: ViewerOptions) {
     this.firstFrame = new Promise((resolve) => { this.firstFrameLanded = resolve; });
     this.ctx = ctx;
     this.host = host;
     host.appendChild(ctx.canvas);
+    this.rest = opts.sharpAtRest ? new Rest() : null;
+    this.tracePace = opts.fillTrace ? new TracePace() : null;
     this.renderer = new Renderer(ctx, opts);
     this.camera = this.renderer.camera;
     // the orbit's range starts as a jeweller's, six millimetres to just over a
@@ -157,13 +190,18 @@ export class Viewer {
       this.ladder = new Ladder(Ladder.FLOOR, 2);
       this.renderer.setSlowness(64);
     }
-    this.renderer.setEconomy(this.ladder.economy);
+    this.renderer.setEconomy(this.economy);
     this.resize();
     this.loop();
   }
 
-  /** The ladder's position, for a page to show: the internal scale and how many rungs are taken. */
-  get pacing() { return { scale: this.ladder.scale, rung: this.ladder.rung, frameMs: this.frameMs, tickMs: this.tickMs }; }
+  /** What is on the screen, for a page to show: the internal scale and how many rungs are taken, which are the ladder's but for a view drawn better at rest. */
+  get pacing() {
+    return {
+      scale: this.stand?.scale ?? this.ladder.scale, rung: this.stand?.whole ? 0 : this.ladder.rung,
+      frameMs: this.frameMs, tickMs: this.tickMs,
+    };
+  }
   /** What the page should multiply its tessellation detail by. */
   get detailFactor() { return this.ladder.economy.detail; }
 
@@ -192,6 +230,8 @@ export class Viewer {
     await this.firstFrame;
     if (this.calibrating) return this.verdict;
     this.calibrating = true;
+    // timed as a frame that moves is drawn, which is what the ladder is for
+    this.stirred(performance.now());
     // measured at full scale, whatever the scale was opened at, so one visit's
     // verdict is the same frame as the next's; a frame has a cost before its
     // first pixel, and a small frame would put that down to its pixels
@@ -277,7 +317,7 @@ export class Viewer {
   setEnvSpin(radians: number) { this.renderer.setEnvSpin(radians); }
   setDebug(mode: number) { this.renderer.setDebug(mode); }
   setContact(v: number) { this.renderer.setContact(v); }
-  setInstanced(groups: InstanceGroup[]) { this.renderer.setInstanced(groups); }
+  setInstanced(groups: InstanceGroup[]) { this.rest?.forget(); this.renderer.setInstanced(groups); }
   move(group: number, matrices: Float32Array, count?: number) { this.renderer.move(group, matrices, count); }
   moveAll(updates: Array<{ group: number; matrices: Float32Array; count?: number }>) { this.renderer.moveAll(updates); }
   setMesh(data: PartMesh) { this.renderer.setMesh(data); }
@@ -306,6 +346,8 @@ export class Viewer {
   setQuality(q: Quality) {
     if (q === this.quality) return;
     this.quality = q;
+    this.stirred(performance.now());
+    this.rest?.forget();
     this.renderer.setQuality(q);
     this.resize();
   }
@@ -379,23 +421,129 @@ export class Viewer {
 
   // ---- internals ----
 
-  private resize = () => {
-    // Render at device resolution up to a budget, then scale down. A retina
-    // canvas the size of a laptop screen sits just inside it; a tall pane or a
-    // large monitor comes down to the same cost rather than crawling.
-    const cw = Math.max(1, this.host.clientWidth), ch = Math.max(1, this.host.clientHeight);
+  /** Device pixels to a CSS one at full scale: what the ladder's scale, or the view at rest's, is a share of. */
+  private fullDpr(cw: number, ch: number): number {
     const budget = this.quality !== 'draft' ? Renderer.PIXEL_BUDGET : Renderer.DRAFT_PIXEL_BUDGET;
     // never below one pixel per CSS pixel at rest: under that, edges stair-step
     // however well they were multisampled, because each rendered pixel is
     // stretched over more than one on screen
     const budgeted = Math.max(Math.min(window.devicePixelRatio, Math.sqrt(budget / (cw * ch))), 1);
-    const dpr = Math.min(budgeted, 2) * this.renderScale * this.ladder.scale;
+    return Math.min(budgeted, 2) * this.renderScale;
+  }
+
+  private resize = () => {
+    this.resizeDue = false;
+    // Render at device resolution up to a budget, then scale down. A retina
+    // canvas the size of a laptop screen sits just inside it; a tall pane or a
+    // large monitor comes down to the same cost rather than crawling.
+    const cw = Math.max(1, this.host.clientWidth), ch = Math.max(1, this.host.clientHeight);
+    const full = this.fullDpr(cw, ch);
+    // a view at rest is planned again for the size it is now, and told what it may spend
+    if (this.rest?.resting) this.takeStand(this.planStand(cw, ch, full));
+    const dpr = full * (this.stand?.scale ?? this.ladder.scale);
     const w = Math.max(1, Math.floor(cw * dpr));
     const h = Math.max(1, Math.floor(ch * dpr));
     this.ctx.canvas.width = w;
     this.ctx.canvas.height = h;
+    // which wiped it: the next tick draws, whatever trace is still being waited for
+    this.traceSentAt = 0;
     this.renderer.setSize(w, h);
   };
+
+  // --- the view at rest, where a page asked for it to be sharp ---
+
+  /** What the renderer may spend: the ladder's, or at rest what the frame has room for. The detail is the page's to rebuild, so it stays the ladder's. */
+  private get economy(): Economy {
+    const ladder = this.ladder.economy;
+    if (!this.rest) return ladder;
+    if (!this.stand) return { ...ladder, supersample: false };
+    return { ...(this.stand.whole ? economyAt(0) : ladder), supersample: this.stand.supersample, detail: ladder.detail };
+  }
+
+  private planStand(cw: number, ch: number, full: number): Stand {
+    const pixels = cw * ch * full * full;
+    const mayOversample = this.quality === 'final' && pixels * Renderer.SUPERSAMPLE ** 2 <= Renderer.PIXEL_BUDGET * 2;
+    return this.rest!.stand(pixels / 1e6, mayOversample, this.verdict?.msPerMpx ?? null, { scale: this.ladder.scale, budget: Viewer.STILL_BUDGET });
+  }
+
+  private takeStand(stand: Stand | null) {
+    this.stand = stand;
+    // the renderer draws again when it is told, so it is told only what is news
+    const now = this.economy, was = this.spending;
+    if (was && (Object.keys(now) as Array<keyof Economy>).every((k) => now[k] === was[k])) return;
+    this.spending = now;
+    this.renderer.setEconomy(now);
+  }
+  /** The economy last given for a stand, or for the lack of one. */
+  private spending: Economy | null = null;
+
+  /** Something moved, changed or is being baked: back to the ladder, if the view was at rest. */
+  private stirred(now: number) {
+    if (this.rest?.stir(now)) this.restand();
+  }
+
+  /** The view has come to rest or left it: draw at what that asks, where it is not what is on the screen. */
+  private restand() {
+    const cw = Math.max(1, this.host.clientWidth), ch = Math.max(1, this.host.clientHeight);
+    const was = this.stand?.scale ?? this.ladder.scale;
+    this.takeStand(this.rest?.resting ? this.planStand(cw, ch, this.fullDpr(cw, ch)) : null);
+    this.restFrameAt = 0;
+    // a canvas told its own size again is wiped, and nothing would be due to fill it
+    if ((this.stand?.scale ?? this.ladder.scale) !== was) this.resizeDue = true;
+  }
+  /**
+   * The canvas is to have a new size, and is given it at the next tick,
+   * before that draws: a size wipes a canvas, and one set after a frame was
+   * drawn into it takes the frame with it.
+   */
+  private resizeDue = false;
+
+  /**
+   * A frame of the view at rest: timed, so the next is planned by what this
+   * one took. If there turns out to be room for a better one it is drawn; if
+   * it ran over it stays, being drawn already. A run of them, as a slider
+   * makes, goes back to the ladder unless they are quick enough to keep up.
+   */
+  private restFrame(now: number) {
+    const run = now - this.restFrameAt < 250;
+    this.restFrameAt = now;
+    this.lastFrameAt = 0;
+    if (run && this.restMs > this.tickMs * 1.5 + 6) { this.stirred(now); return; }
+    if (this.fenceBusy || document.hidden) return;
+    const stand = this.stand!, mpx = this.renderer.renderPixels / 1e6;
+    this.fence().then((ms) => {
+      if (document.hidden || this.calibrating || this.stand !== stand) return;
+      this.restMs = ms;
+      this.stillFrames.push(ms);
+      if (this.stillFrames.length > 60) this.stillFrames.shift();
+      this.rest!.learn(ms, mpx, stand.whole);
+      const cw = Math.max(1, this.host.clientWidth), ch = Math.max(1, this.host.clientHeight);
+      const next = this.planStand(cw, ch, this.fullDpr(cw, ch));
+      const size = (s: Stand) => s.scale * (s.supersample ? Renderer.SUPERSAMPLE : 1);
+      const better = size(next) > size(stand) * 1.05;
+      const at = `scale ${stand.scale.toFixed(2)}${stand.supersample ? ' supersampled' : ''}${stand.whole ? '' : `, rung ${this.ladder.rung}`}`;
+      // a slider dragged at rest is a frame a tick, and the journal is bounded: only what is news
+      if (at !== this.notedStand) this.note(`at rest: ${at}, ${ms.toFixed(0)} ms at ${mpx.toFixed(2)} Mpx${better ? ', with room for more' : ''}`);
+      this.notedStand = at;
+      if (better) this.restand();
+    }, () => {});
+  }
+
+  /** When the traced frame being timed was sent; 0 while none is. */
+  private traceSentAt = 0;
+  /** A traced frame, timed so the next takes as much as the GPU keeps up with. */
+  private traceFrame() {
+    if (!this.tracePace || this.fenceBusy || document.hidden) return;
+    const traced = this.renderer.tracedPixels;
+    const band = Math.min(TRACE_BAND, this.renderer.renderPixels);
+    this.traceSentAt = performance.now();
+    this.fence().then((ms) => {
+      this.traceSentAt = 0;
+      if (document.hidden || this.calibrating) return;
+      this.tracePace!.timed(ms, traced, this.tickMs, band);
+      this.renderer.tracePixels = this.tracePace!.pixels;
+    }, () => { this.traceSentAt = 0; });
+  }
 
   private loop = () => {
     this.raf = requestAnimationFrame(this.loop);
@@ -406,6 +554,14 @@ export class Viewer {
     const moving = this.controls.moving;
     this.controls.update();
     this.renderer.setMoving(moving);
+    if (this.rest) {
+      if (moving || this.renderer.settling) this.stirred(tickNow);
+      else if (this.rest.due(tickNow)) { this.rest.settle(); this.restand(); }
+      if (this.resizeDue) this.resize();
+    }
+    // a trace that is not under way begins again at one band, and so does one
+    // while a bake has the GPU: what room that leaves is not what there is
+    if (this.tracePace && (moving || this.renderer.settling || this.quality !== 'traced')) { this.tracePace.reset(); this.renderer.tracePixels = null; }
     // nothing to draw when nothing has changed: the GPU idles and the page stays responsive
     if (!this.renderer.pending) {
       // A tick we spend nothing on is the display's own cadence, and it costs
@@ -414,6 +570,10 @@ export class Viewer {
       if (sinceTick > 1 && sinceTick < 250) this.tickMs = this.tickMs * 0.9 + sinceTick * 0.1;
       return;
     }
+    // more than the GPU keeps up with was asked of it: what is queued is let
+    // through before more is added, or the page would wait behind all of it.
+    // At one band the browser's own limit is left to it, as it always was
+    if (!moving && this.traceSentAt && this.renderer.tracePixels !== null && tickNow - this.traceSentAt > TracePace.late(this.tickMs)) return;
     // the focus follows the orbit's distance, refreshed only on a frame that
     // is due anyway: the orbit goes on easing by hairs after it reports
     // settled, and those must not keep the renderer awake
@@ -430,8 +590,17 @@ export class Viewer {
     // every three hundred milliseconds, so the trace never got past a
     // handful of samples. The gap is forgotten so the next run after the
     // trace is not judged against a sample's.
-    else if (this.quality === 'traced' && !moving) this.lastFrameAt = 0;
-    else if (!this.pace()) this.fenceStill();
+    else if (this.quality === 'traced' && !moving) {
+      this.lastFrameAt = 0;
+      if (this.renderer.tracedPixels > 0) this.traceFrame();
+    }
+    else if (this.rest?.resting) this.restFrame(tickNow);
+    // a still frame a bake is landing in has the bake's time in it, which is no measure of the piece
+    else if (this.rest && !moving && this.renderer.settling) this.lastFrameAt = 0;
+    else {
+      this.rest?.stir(tickNow);
+      if (!this.pace()) this.fenceStill();
+    }
     this.onFrame?.();
   };
 
@@ -575,8 +744,9 @@ export class Viewer {
     this.frameMs = this.tickMs;
     this.lastScaleStep = now;
     this.note(`ladder → scale ${this.ladder.scale.toFixed(2)}, rung ${this.ladder.rung}: ${why}`);
-    const was = this.renderer.setEconomy(this.ladder.economy);
-    this.resize();
+    const was = this.renderer.setEconomy(this.economy);
+    this.spending = this.economy;
+    if (this.rest) this.resizeDue = true; else this.resize();
     if (this.verdict) {
       this.verdict = { ...this.verdict, scale: this.ladder.scale, rung: this.ladder.rung, at: Date.now() };
       verdicts.save(this.verdict);

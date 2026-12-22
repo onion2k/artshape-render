@@ -110,14 +110,21 @@ of the full bake — it failed about half of full runs and never alone.
 ## What's not covered, and why
 
 `src/render/viewer.ts` — the canvas, the orbit, the frame loop and the
-adaptive resolution — has no automated coverage; the arithmetic under its
-calibration (the scale to open at, the tier suggested, the median, the
-stored verdict and its shelf life) and the ladder it drives (the scale
-to its floor, then the rungs in order, and the two guards on the way
-back up), and the bakes' budgets from the verdict (the square-root
-scaling, the floors, the second bounce given up at four times slower)
-are pure in `src/render/calibrate.ts` and tested in
-`calibrate.test.ts`; the fenced timing itself is not. The renderer under it has
+adaptive resolution — is covered for what it draws at rest and how it paces
+a trace (`viewer.gpu.test.ts`: a viewer on a page, each option beside the
+viewer that was not asked for it, and what a frame takes said by the test,
+since the suite's other files share the GPU); the rest of it is not. The
+arithmetic under its calibration (the scale to open at, the tier suggested,
+the median, the stored verdict and its shelf life), the ladder it drives (the
+scale to its floor, then the rungs in order, and the two guards on the way
+back up), the view at rest (`Rest`), the trace's pace (`TracePace`, against a
+GPU that behaves as one was measured to), and the bakes' budgets from the
+verdict (the square-root scaling, the floors, the second bounce given up at
+four times slower) are pure in `src/render/calibrate.ts` and tested in
+`calibrate.test.ts`; the fenced timing itself is not. The film's grain is held
+to a flat page (`film.gpu.test.ts`), and to v0.51.0's own pixels where it was
+not asked to move; a frame of several bands is held to the bit to the same
+samples taken one a frame (`trace.gpu.test.ts`). The renderer under it has
 one headless test (`src/render/__tests__/renderer.gpu.test.ts`, under
 `npm run test:gpu`): a device with no canvas, the rosette sketch, a frame
 into a texture, and its pixels read back — the piece is at the centre and
