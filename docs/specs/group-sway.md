@@ -153,8 +153,13 @@ layout and no pipeline for sway.
   export) and the declarations of the vertex buffer and bind group layouts
   to hashes taken from v0.49.0. What it cannot hold, and the pixel goldens
   still must, is the order of draws and which pipeline a group is handed.
-- **Cost.** Not yet measured: `perf:gpu`'s `standard sway`, `standard sway
-  still` and `standard trees` (four hundred boxes three high, swaying, with
-  the wind off the rung, and plain) are written and owed a run on a quiet GPU
-  before release; the figure goes here, in the README and in the release's
-  commit.
+- **Cost** (apple/metal-3, M4 Pro, 1280x800, run on the tree at 734344a).
+  Under 0.01 ms a frame over four hundred boxes three high: 0.007 ms in each
+  of the three runs of `npm run perf:gpu` that passed the gate with nothing
+  else known to be on the GPU. `standard sway` read 0.63 ms in all three;
+  `standard trees`, the same boxes plain, 0.62, 0.63 and 0.62; and `standard
+  sway still`, with the wind off the rung, the same as the plain ones. Five
+  more runs on a busier machine read from -0.003 to 0.010, so it is about as
+  small as the gate can tell from nothing; a sixth, taken while another
+  suite had the GPU, was thrown away. The three scenes have no baseline yet,
+  so the gate reports them and does not hold them.

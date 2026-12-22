@@ -531,8 +531,10 @@ What the measurements settled, so nobody has to re-argue it:
   for none of it compiles nothing more, makes no buffer or layout, and draws
   the frames of v0.49.0 to the bit: every shader that existed is the text it
   was (`sway-unasked.test.ts`, from hashes of v0.49.0) and the goldens hold the
-  pixels. Its cost is `standard sway` against `standard trees` in `perf:gpu`
-  (four hundred swaying boxes three high). See `docs/specs/group-sway.md`.
+  pixels. It costs under 0.01 ms a frame on an M4 Pro at 1280x800, over four
+  hundred swaying boxes three high (`standard sway` against `standard trees` in
+  `perf:gpu`, 0.63 ms against 0.62), and nothing to be seen with the wind off.
+  See `docs/specs/group-sway.md`.
 - **Toon is a look, and a tone.** `look.shading = 'toon'` draws every
   group through a permutation that lights a surface at its own colour, in
   one smooth ramp from a shade to the full sun, and tints the sky's light by
@@ -838,7 +840,7 @@ that leaks a line into them is caught.
 
 ## Checking it
 
-    npm test          1,406 tests, node
+    npm test          1,410 tests, node
     npm run test:gpu  164 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
