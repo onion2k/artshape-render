@@ -362,6 +362,15 @@ export interface RendererOptions {
    * tracer, and off unless asked for.
    */
   brushedTrace?: boolean;
+  /**
+   * Trace a cut stone as if what holds it had been cut to seat it. A stone is
+   * fastened by its girdle, so in the scene its pavilion stands in the same
+   * place as the metal under it; without this a path inside the stone meets
+   * that metal, and comes back out without the stone's colour. With it there
+   * is only the stone inside the stone, as the raster path has it. A build of
+   * the tracer, and off unless asked for.
+   */
+  seatedStones?: boolean;
 }
 
 export class Renderer {
@@ -612,7 +621,7 @@ export class Renderer {
 
   /** Whether the light on the table is baked; see `RendererOptions.bakedTable`. */
   private readonly bakedTable: boolean;
-  private readonly traceBuild: { clean: boolean; brushed: boolean };
+  private readonly traceBuild: { clean: boolean; brushed: boolean; seated: boolean };
   /** What reaches the table over the disc, as large as the key's shadow map, whose texel it matches; null unless the table is baked. */
   private tableLight: GPUTexture | null = null;
   private tableLightDirty = false;
@@ -629,7 +638,7 @@ export class Renderer {
 
   constructor(ctx: Gpu, opts: RendererOptions = {}) {
     this.bakedTable = opts.bakedTable ?? false;
-    this.traceBuild = { clean: opts.cleanTrace ?? false, brushed: opts.brushedTrace ?? false };
+    this.traceBuild = { clean: opts.cleanTrace ?? false, brushed: opts.brushedTrace ?? false, seated: opts.seatedStones ?? false };
     this.gemBounces = Math.max(1, Math.round(opts.gemBounces ?? 6));
     this.ctx = ctx;
     const { device } = ctx;

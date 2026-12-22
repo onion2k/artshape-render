@@ -132,7 +132,9 @@ change it, and to the tracer in a wide shadow. `cleantrace.gpu.test.ts` counts
 the dots and holds the light left when they are gone, a glaze over polished
 metal among it; `brushed.gpu.test.ts` the streak, its turning with the part,
 and that no light is made or lost from above or from low down either way of
-the grain. `stilltrace.gpu.test.ts` holds when a trace is shown, that it comes
+the grain. `seated.gpu.test.ts` holds a sapphire's colour sunk in wood, in gold
+and against another stone, and that no light comes up through a cloth it is
+pressed into. `stilltrace.gpu.test.ts` holds when a trace is shown, that it comes
 in by steps over the frame that is on the screen, and what it leaves alone;
 `picture.gpu.test.ts` what is in a picture, that the page is as it was, and
 that it can be called off. `page.ts` is the page they share with

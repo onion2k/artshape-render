@@ -882,7 +882,7 @@ A test hashes the shaders a default build compiles, so a permutation
 that leaks a line into them is caught.
 
 What a page that shows one still thing may ask for, each off unless it is.
-Three go to the `Renderer` or the `Viewer`:
+Four go to the `Renderer` or the `Viewer`:
 
 - `bakedTable`: the light on the table worked out once into a map, rather
   than at every pixel of it and again wherever polished metal reflects it.
@@ -895,8 +895,13 @@ Three go to the `Renderer` or the `Viewer`:
   tracer otherwise draws nearly black.
 - `brushedTrace`: brushed metal under the tracer draws a reflection out
   across its grain, as the raster path always has.
+- `seatedStones`: a cut stone traced as if its setting had been cut to seat
+  it. A stone is fastened by its girdle, so its lower half stands in the same
+  place as the metal, and without this a path inside the stone meets that
+  metal and comes back without the stone's colour.
 
-The last two together cost 8 to 14% more a sample.
+`cleanTrace` and `brushedTrace` together cost 8 to 14% more a sample, and
+`seatedStones` about 5.
 
 And two are the `Viewer`'s. `traceAtRest` gives a view in `final` that
 nothing has stirred for 300 ms to the tracer, and brings the trace in over
@@ -909,7 +914,7 @@ page's canvas left as it was.
 ## Checking it
 
     npm test          1,464 tests, node
-    npm run test:gpu  603 tests, headless Chrome with a real device
+    npm run test:gpu  610 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 

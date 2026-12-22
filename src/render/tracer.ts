@@ -104,9 +104,10 @@ fn brushedG1(w: vec3f, a: vec2f) -> f32 {
 /**
  * The tracer's source: as it is; or built to leave no speckles, as
  * `RendererOptions.cleanTrace` says; or with brushed metal as metal that has
- * been brushed, as `RendererOptions.brushedTrace` does.
+ * been brushed, as `RendererOptions.brushedTrace` does; or with stones that
+ * their settings were cut for, as `RendererOptions.seatedStones` does.
  */
-export function traceSource({ clean = false, brushed = false }: { clean?: boolean; brushed?: boolean } = {}): string {
+export function traceSource({ clean = false, brushed = false, seated = false }: { clean?: boolean; brushed?: boolean; seated?: boolean } = {}): string {
   const tame = (light: string) => (clean ? `tame(${light}, scattered)` : light);
   return `
 ${FRAME_STRUCT}
@@ -268,7 +269,17 @@ fn triHit(o: vec3f, d: vec3f, i: u32, tMax: f32) -> vec3f {
   return vec3f(tt, u, v);
 }
 
-fn trace(o: vec3f, d: vec3f, tMaxIn: f32) -> Hit {
+${seated ? `/**
+ * The stone the path is inside of, while it is inside one: where its vertices
+ * begin and how many they are. A stone and what holds it are drawn as two
+ * solids in the one place, and a jeweller would have cut a seat: so inside the
+ * stone there is only the stone, out to its own facets, and no metal is met.
+ * The table is: nobody cuts that, and a cloth lies against what is pressed in it.
+ */
+var<private> inStone = false;
+var<private> stone = vec2u(0u);
+
+` : ''}fn trace(o: vec3f, d: vec3f, tMaxIn: f32) -> Hit {
   var hit: Hit;
   hit.t = tMaxIn; hit.tri = 0xffffffffu; hit.ground = false;
   // the table first, so the rest of the walk can stop short of it: a plane,
@@ -286,7 +297,7 @@ fn trace(o: vec3f, d: vec3f, tMaxIn: f32) -> Hit {
     let n = nodes[node];
     if (n.count > 0u) {
       for (var i = 0u; i < n.count; i++) {
-        let r = triHit(o, d, n.left + i, hit.t);
+${seated ? '        if (inStone && tris[n.left + i].a - stone.x >= stone.y) { continue; }\n' : ''}        let r = triHit(o, d, n.left + i, hit.t);
         if (r.x > 0.0) { hit.t = r.x; hit.u = r.y; hit.v = r.z; hit.tri = n.left + i; hit.ground = false; }
       }
       if (sp == 0) { break; }
@@ -338,7 +349,7 @@ struct Surf {
   fade: f32,
 ${brushed ? `  /** The way across the brushing, and how hard it was brushed: 0 for not at all. */
   across: vec3f, stretch: f32,
-` : ''}};
+` : ''}${seated ? '  /** Which stone it is: where its vertices begin, and how many they are. */\n  stone: vec2u,\n' : ''}};
 
 fn attr(i: u32, k: u32) -> f32 { return attrs[i * ATTR + k]; }
 
@@ -390,7 +401,7 @@ ${brushed ? '    // a satin has its floats all one way, as the scratches are\n  
   let g = GroupInfo(gi.x, gi.y, gi.z, gi.w);
   material = materials[tri.group].m;
   let inst = (tri.a - g.flatBase) / g.vertexCount;
-  let ia = g.attrBase + (tri.a - g.flatBase) % g.vertexCount;
+${seated ? '  s.stone = vec2u(g.flatBase + inst * g.vertexCount, g.vertexCount);\n' : ''}  let ia = g.attrBase + (tri.a - g.flatBase) % g.vertexCount;
   let ib = g.attrBase + (tri.b - g.flatBase) % g.vertexCount;
   let ic = g.attrBase + (tri.c - g.flatBase) % g.vertexCount;
   let w = vec3f(1.0 - hit.u - hit.v, hit.u, hit.v);
@@ -971,8 +982,10 @@ ${clean ? '  var blur = 0.0;\n' : ''}  var inGem = false;
   var skySampled = false;
   var lastPdf = 0.0;
   for (var bounce = 0u; bounce <= params.gemBounces; bounce++) {
-    let hit = trace(o, d, 1e6);
-    if (hit.tri == 0xffffffffu && !hit.ground) {
+${seated ? '    inStone = inGem;\n' : ''}    let hit = trace(o, d, 1e6);
+${seated ? `    // out between two facets, for want of precision: it goes on from there
+    if (inGem && hit.tri == 0xffffffffu && !hit.ground) { inGem = false; continue; }
+` : ''}    if (hit.tri == 0xffffffffu && !hit.ground) {
       // the sky lights the piece and shows in it; behind the piece the raster
       // path draws the page's colour, and so does this, so the two agree
       // With the sky's distribution to sample by, the sky is read sharp: the
@@ -1050,7 +1063,7 @@ ${clean ? '  var blur = 0.0;\n' : ''}  var inGem = false;
         }
         lastSpecular = true; skyDir = d; skyRough = 0.0;
       }
-      continue;
+${seated ? '      stone = s.stone;\n' : ''}      continue;
     }
 
     // direct light at this point — the lights, and the sky by its own
@@ -1168,7 +1181,7 @@ export class PathTracer {
   readonly materialLayout: GPUBindGroupLayout;
 
   /** `mmPerUnit`: millimetres in one world unit, for the step off a surface. `build`: which of the tracer's builds, see `traceSource`. */
-  constructor(private ctx: Gpu, frameLayout: GPUBindGroupLayout, private mmPerUnit = 1, build: { clean?: boolean; brushed?: boolean } = {}) {
+  constructor(private ctx: Gpu, frameLayout: GPUBindGroupLayout, private mmPerUnit = 1, build: { clean?: boolean; brushed?: boolean; seated?: boolean } = {}) {
     const { device } = ctx;
     const c = GPUShaderStage.COMPUTE;
     this.materialLayout = device.createBindGroupLayout({
