@@ -18,6 +18,16 @@ export interface Film {
   vignette: number;
   /** Film grain, 0..1. */
   grain: number;
+  /**
+   * What the grain is laid on. `'picture'` is the finished picture, after the
+   * display's curve, where it is an even few levels in the dark as in the
+   * middle, and less in the highlights. `'light'` is the light before that
+   * curve, which is steepest at black: the shadows take several times the
+   * grain, and a black page comes out twice as bright. It was a mistake, and
+   * is what a film that says nothing gets, so that no picture already chosen
+   * by eye changes under its maker.
+   */
+  grainOn?: 'light' | 'picture';
   /** Lateral colour at the edges of the frame, 0..1. */
   fringe: number;
 }
@@ -172,7 +182,9 @@ struct Params {
   bloom: f32, raw: f32, tonemap: f32, vignette: f32, grain: f32, fringe: f32,
   // focus peaking: 0 off, else the distance in focus, the blur's strength and its
   // widest circle, so what would blur under two pixels can be tinted as sharp
-  peak: f32, focus: f32, strength: f32, maxRadius: f32, subject: f32, _p: f32,
+  peak: f32, focus: f32, strength: f32, maxRadius: f32, subject: f32,
+  // whether the grain is laid on the picture, after the display's curve, or on the light before it
+  grainOnPicture: f32,
 };
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -246,10 +258,13 @@ fn hash(p: vec2f) -> f32 {
   // the lens lets less through toward its corners
   lit *= 1.0 - params.vignette * smoothstep(0.15, 1.1, r2);
   var colour = select(acesFit(lit), agx(lit), params.tonemap > 0.5);
-  // grain in the display domain, finer in the highlights as on film, and
-  // fixed to the pixel rather than the frame so a still frame stays still
+  // grain, finer in the highlights as on film, and fixed to the pixel
+  // rather than the frame so a still frame stays still; laid here on the
+  // light, or below on the picture, as the film asks
   let g = (hash(uv * size) - 0.5) * params.grain * 0.12;
-  colour = clamp(colour + g * (1.0 - colour * 0.6), vec3f(0.0), vec3f(1.0));
+  if (params.grainOnPicture < 0.5) {
+    colour = clamp(colour + g * (1.0 - colour * 0.6), vec3f(0.0), vec3f(1.0));
+  }
   if (params.raw > 0.5) { colour = s; }
   // focus peaking: the piece and the table carry their distance in alpha
   // (the table's negated); what lies within the sharp band goes green
@@ -269,7 +284,11 @@ fn hash(p: vec2f) -> f32 {
       colour = mix(colour, vec3f(0.25, 0.95, 0.4), sharp * 0.55);
     }
   }
-  return vec4f(srgb(colour), 1.0);
+  var shown = srgb(colour);
+  if (params.grainOnPicture > 0.5) {
+    shown = clamp(shown + g * (1.0 - shown * 0.6), vec3f(0.0), vec3f(1.0));
+  }
+  return vec4f(shown, 1.0);
 }`;
 
 export class PostChain {
@@ -523,6 +542,7 @@ export class PostChain {
     this.compositeData[8] = opts.dof > 0 ? opts.dof : 0.5;
     this.compositeData[9] = Math.max(6, Math.min(this.renderWidth, this.renderHeight) * 0.03);
     this.compositeData[10] = opts.subject;
+    this.compositeData[11] = opts.film.grainOn === 'picture' ? 1 : 0;
     device.queue.writeBuffer(this.compositeParams, 0, this.compositeData);
 
     const draw = (pipeline: GPURenderPipeline, bind: GPUBindGroup, target: GPUTextureView, load: GPULoadOp) => {
