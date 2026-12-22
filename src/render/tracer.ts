@@ -25,7 +25,90 @@ import { shader, type Gpu } from '../gpu/context';
 import { COMMON, CUSHION_FIELD, FRAME_STRUCT, GROUND_STRUCT, MATERIAL_FIELDS, MATERIAL_STRUCT, TABLE_SURFACES } from './shaders';
 import type { TracedScene } from './bvh';
 
-export const TRACE_WGSL = `
+/**
+ * What a clean trace gives up, and where. A path that has left something matte
+ * and then meets polished metal finds the light in it by chance: one path in a
+ * thousand comes back a thousand times too bright, and what should be a soft
+ * patch of light on the table is a scatter of white dots that no number of
+ * samples a person would wait for ever fills in.
+ *
+ * So past a bounce, a surface is taken to be no sharper than `BLUR` of the
+ * roughness the bounce had. A table spreads what reaches it over the whole
+ * sky's half, and cannot show how sharp the metal was; the light thrown on it
+ * keeps its place and its strength and has a softer edge. In proportion, not
+ * at a stroke: satin is a bounce too, and one that can tell, and roughening
+ * everything seen in it put a gold tint on a copper bead that was not there.
+ *
+ * And what one path may add after a bounce is held to `CAP` times what the
+ * film shows as white, or near it, which is for the glints the blur does not
+ * reach: inside a stone, or metal seen in metal.
+ */
+const BLUR = 0.35;
+const CAP = 16;
+const CLEAN = `
+fn tame(c: vec3f, scattered: bool) -> vec3f {
+  if (!scattered) { return c; }
+  let most = max(max(c.r, c.g), c.b) * frame.exposure;
+  return c * min(1.0, ${CAP.toFixed(1)} / max(most, 1e-6));
+}
+`;
+
+/**
+ * And a glaze over metal is not metal. By the weights the tracer has always
+ * had, a metal under an enamel takes every bounce that the glass does not, and
+ * the enamel's own colour none, so the sky lights it only by being sampled
+ * for: and over polished metal, which is taken for a mirror, it is not. White
+ * enamel on polished silver came out a tenth as bright as on satin. So here the
+ * bounces are shared by what each layer gives back, and a mirror is a mirror
+ * only where nothing is over it.
+ */
+const CLEAN_LOBES = `let body = mix(1.0 - mix(fs, 1.0, s.metallic), dot(s.coatBody, vec3f(0.333)), s.coat);
+  let through = mix(1.0, dot(s.coatThrough, vec3f(0.333)), s.coat);
+  let spec = under * mix(fs, 1.0, s.metallic) * through;
+  let diff = under * body;
+  return vec3f(fc, spec, diff) / max(fc + spec + diff, 1e-4);`;
+
+/**
+ * Metal that has been brushed: fine scratches all one way, which spread a
+ * reflection wide across them and hardly at all along them. The same GGX as the
+ * rest, with a width for each way (Burley's, sampled as Heitz has it), where
+ * the raster path leans the normal over to much the same end. `STRETCH` is how
+ * far towards fully rough a finish brushed as hard as can be is spread, on a
+ * scale of the exponent: chosen beside the raster path on steel in the studio.
+ */
+const STRETCH = 0.7;
+const BRUSHED = `
+/** The lobe's widths: across the brushing, and along it. */
+fn brushedAlpha(s: Surf) -> vec2f {
+  let a = max(s.roughness * s.roughness, 0.002);
+  return vec2f(pow(a, 1.0 - ${STRETCH} * s.stretch), max(a * (1.0 - s.stretch), 0.002));
+}
+/** The surface's frame, turned so that x is across the brushing. */
+fn brushedFrame(s: Surf) -> mat3x3f {
+  let x = s.across - s.n * dot(s.across, s.n);
+  let size = length(x);
+  if (size < 1e-4) { return basis(s.n); }
+  return mat3x3f(x / size, cross(s.n, x / size), s.n);
+}
+fn brushedD(h: vec3f, a: vec2f) -> f32 {
+  let q = vec3f(h.xy / a, h.z);
+  let l = dot(q, q);
+  return 1.0 / (PI * a.x * a.y * l * l);
+}
+fn brushedG1(w: vec3f, a: vec2f) -> f32 {
+  let t = w.xy * a;
+  return 2.0 * w.z / (w.z + sqrt(dot(t, t) + w.z * w.z));
+}
+`;
+
+/**
+ * The tracer's source: as it is; or built to leave no speckles, as
+ * `RendererOptions.cleanTrace` says; or with brushed metal as metal that has
+ * been brushed, as `RendererOptions.brushedTrace` does.
+ */
+export function traceSource({ clean = false, brushed = false }: { clean?: boolean; brushed?: boolean } = {}): string {
+  const tame = (light: string) => (clean ? `tame(${light}, scattered)` : light);
+  return `
 ${FRAME_STRUCT}
 ${COMMON}
 ${MATERIAL_STRUCT}
@@ -253,11 +336,21 @@ struct Surf {
   inside: bool,
   /** How much of the table is table here: the disc fades to the page's colour at its rim. */
   fade: f32,
-};
+${brushed ? `  /** The way across the brushing, and how hard it was brushed: 0 for not at all. */
+  across: vec3f, stretch: f32,
+` : ''}};
 
 fn attr(i: u32, k: u32) -> f32 { return attrs[i * ATTR + k]; }
 
-fn surfaceAt(hit: Hit, o: vec3f, d: vec3f, dist: f32) -> Surf {
+${brushed ? `/** The way the part's grain runs at a vertex, in its own coordinates. */
+fn grainAt(i: u32) -> vec3f {
+  let e = vec2f(attr(i, 10u), attr(i, 11u));
+  let z = 1.0 - abs(e.x) - abs(e.y);
+  let folded = (1.0 - abs(e.yx)) * select(vec2f(1.0), vec2f(-1.0), e < vec2f(0.0));
+  return normalize(vec3f(select(e, folded, z < 0.0), z));
+}
+
+` : ''}fn surfaceAt(hit: Hit, o: vec3f, d: vec3f, dist: f32) -> Surf {
   var s: Surf;
   s.p = o + d * hit.t;
   s.emission = vec3f(0.0);
@@ -290,7 +383,7 @@ fn surfaceAt(hit: Hit, o: vec3f, d: vec3f, dist: f32) -> Surf {
     }
     s.f0 = vec3f(0.04);
     s.roughness = clamp(surface.roughness, 0.05, 1.0);
-    return s;
+${brushed ? '    // a satin has its floats all one way, as the scratches are\n    s.across = vec3f(0.0, 1.0, 0.0); s.stretch = surface.aniso;\n' : ''}    return s;
   }
   let tri = tris[hit.tri];
   let gi = groupTable.items[tri.group];
@@ -479,7 +572,14 @@ fn surfaceAt(hit: Hit, o: vec3f, d: vec3f, dist: f32) -> Surf {
     s.f0 = vec3f(0.04); s.metallic = 0.0; s.body = body;
   }
 
-  // enamel: a glass coat over its own colour, the metal showing through by its transparency
+${brushed ? `  s.stretch = material.anisotropy;
+  if (s.stretch > 0.0) {
+    // a grain runs both ways, and the three corners may have it by either end
+    let ga = grainAt(ia); let gb = grainAt(ib); let gc = grainAt(ic);
+    let grain = ga * w.x + gb * w.y * select(1.0, -1.0, dot(ga, gb) < 0.0) + gc * w.z * select(1.0, -1.0, dot(ga, gc) < 0.0);
+    s.across = cross(rot * grain, n);
+  }
+` : ''}  // enamel: a glass coat over its own colour, the metal showing through by its transparency
   if (enamel > 0.001 && !gemstone && !light) {
     s.coat = enamel;
     s.coatRough = ENAMEL_ROUGHNESS;
@@ -539,8 +639,8 @@ fn smithG1(ndx: f32, a: f32) -> f32 {
   return 2.0 * ndx / (ndx + sqrt(a2 + (1.0 - a2) * ndx * ndx));
 }
 /** Sample the visible normals of a GGX lobe (Heitz), in the frame where z is the normal. */
-fn sampleVndf(v: vec3f, a: f32, r1: f32, r2: f32) -> vec3f {
-  let vh = normalize(vec3f(a * v.x, a * v.y, v.z));
+fn sampleVndf(v: vec3f, a: ${brushed ? 'vec2f' : 'f32'}, r1: f32, r2: f32) -> vec3f {
+  let vh = normalize(vec3f(${brushed ? 'a * v.xy' : 'a * v.x, a * v.y'}, v.z));
   let lensq = vh.x * vh.x + vh.y * vh.y;
   let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(-vh.y, vh.x, 0.0) * inverseSqrt(lensq), lensq > 0.0);
   let t2 = cross(vh, t1);
@@ -551,7 +651,7 @@ fn sampleVndf(v: vec3f, a: f32, r1: f32, r2: f32) -> vec3f {
   let sa = 0.5 * (1.0 + vh.z);
   p2 = (1.0 - sa) * sqrt(max(1.0 - p1 * p1, 0.0)) + sa * p2;
   let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
-  return normalize(vec3f(a * nh.x, a * nh.y, max(0.0, nh.z)));
+  return normalize(vec3f(${brushed ? 'a * nh.xy' : 'a * nh.x, a * nh.y'}, max(0.0, nh.z)));
 }
 fn basis(n: vec3f) -> mat3x3f {
   let up = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(n.z) > 0.999);
@@ -572,7 +672,7 @@ fn coneDir(dir: vec3f, size: f32, r1: f32, r2: f32) -> vec3f {
   return basis(normalize(dir)) * vec3f(sinT * cos(phi), sinT * sin(phi), cosT);
 }
 
-/**
+${brushed ? BRUSHED : ''}/**
  * The surface's reflectance for a pair of directions, and the density its
  * sampler would have drawn l with: the layers summed, and the lobes'
  * densities mixed by the same weights the sampler uses.
@@ -583,10 +683,10 @@ fn lobeWeights(s: Surf, ndv: f32) -> vec3f {
   let fc = s.coat * (0.04 + 0.96 * pow(1.0 - ndv, 5.0));
   let under = 1.0 - fc;
   let fs = dot(fresnel(s.f0, ndv), vec3f(0.333));
-  let spec = under * mix(fs, 1.0, s.metallic);
+  ${clean ? CLEAN_LOBES : `let spec = under * mix(fs, 1.0, s.metallic);
   let diff = under * (1.0 - mix(fs, 1.0, s.metallic));
   let sum = max(fc + spec + diff, 1e-4);
-  return vec3f(fc, spec, max(diff, 0.02 * under)) / sum;
+  return vec3f(fc, spec, max(diff, 0.02 * under)) / sum;`}
 }
 fn evalBsdf(s: Surf, v: vec3f, l: vec3f) -> Bsdf {
   var out: Bsdf;
@@ -614,14 +714,20 @@ fn evalBsdf(s: Surf, v: vec3f, l: vec3f) -> Bsdf {
   }
   // the specular under it
   {
-    let a = max(s.roughness * s.roughness, 0.002);
+${brushed ? `    let a = brushedAlpha(s);
+    let turned = transpose(brushedFrame(s));
+    let d = brushedD(turned * h, a);
+    let vt = turned * v;
+    let gv = brushedG1(vec3f(vt.xy, ndv), a);
+    let g = gv * brushedG1(turned * l, a);
+` : `    let a = max(s.roughness * s.roughness, 0.002);
     let d = ggxD(ndh, a);
     let g = smithG1(ndv, a) * smithG1(ndl, a);
-    var f = fresnel(s.f0, vdh);
+`}    var f = fresnel(s.f0, vdh);
     // under an enamel the metal's highlight is dyed by the glass on its way in and out
     if (s.coat > 0.0) { f = f * mix(vec3f(1.0), s.coatThrough, s.coat); }
     out.f += throughCoat * f * d * g / (4.0 * ndv * ndl);
-    out.pdf += wgt.y * d * smithG1(ndv, a) / (4.0 * ndv);
+    out.pdf += wgt.y * d * ${brushed ? 'gv' : 'smithG1(ndv, a)'} / (4.0 * ndv);
   }
   // the diffuse body, and an enamel's own colour under its glass
   let body = mix(s.body, s.coatBody, s.coat);
@@ -650,14 +756,18 @@ fn sampleBsdf(s: Surf, v: vec3f) -> Sampled {
   out.specular = false;
   if (r < wgt.x) {
     let a = max(s.coatRough * s.coatRough, 0.002);
-    let h = frame * sampleVndf(vl, a, rand(), rand());
+    let h = frame * sampleVndf(vl, ${brushed ? 'vec2f(a)' : 'a'}, rand(), rand());
     l = reflect(-v, h);
     out.specular = s.coatRough < 0.15;
     out.skyDir = reflect(-v, n); out.skyRough = s.coatRough;
   } else if (r < wgt.x + wgt.y) {
-    let a = max(s.roughness * s.roughness, 0.002);
+${brushed ? `    let turned = brushedFrame(s);
+    var vt = transpose(turned) * v;
+    vt = normalize(vec3f(vt.xy, max(vt.z, 0.05)));
+    let h = turned * sampleVndf(vt, brushedAlpha(s), rand(), rand());
+` : `    let a = max(s.roughness * s.roughness, 0.002);
     let h = frame * sampleVndf(vl, a, rand(), rand());
-    l = reflect(-v, h);
+`}    l = reflect(-v, h);
     out.specular = s.roughness < 0.15;
     out.skyDir = reflect(-v, n); out.skyRough = s.roughness;
   } else {
@@ -839,7 +949,7 @@ fn sky(d: vec3f, roughness: f32) -> vec3f {
   return env(spinZ(frame.envSpin) * d, roughness * frame.maxLod);
 }
 
-// --- one path ---
+${clean ? CLEAN : ''}// --- one path ---
 fn radiance(o0: vec3f, d0: vec3f) -> vec3f {
   var o = o0; var d = d0;
   var throughput = vec3f(1.0);
@@ -852,7 +962,7 @@ fn radiance(o0: vec3f, d0: vec3f) -> vec3f {
   // of the sky is only ever a glow on that surface: read it blurred, or a
   // polished ring beside a table covers it in fireflies for a thousand samples
   var scattered = false;
-  var inGem = false;
+${clean ? '  var blur = 0.0;\n' : ''}  var inGem = false;
   var gemAbsorb = vec3f(0.0);
   var channel = -1;   // which channel a dispersed path carries, or all
   // whether the sky was sampled at the last surface, and the density the
@@ -884,12 +994,14 @@ fn radiance(o0: vec3f, d0: vec3f) -> vec3f {
       }
       let sharp = params.skyCount > 0u;
       let read = select(sky(skyDir, skyRough), sky(d, 0.0), sharp);
-      result += throughput * select(read * w, ground.background, bounce == 0u);
+      result += ${tame('throughput * select(read * w, ground.background, bounce == 0u)')};
       break;
     }
     dist += hit.t;
     if (inGem) { throughput *= exp(-gemAbsorb * hit.t); }
-    let s = surfaceAt(hit, o, d, dist);
+    ${clean ? `var s = surfaceAt(hit, o, d, dist);
+    // what a matte bounce lit, seen no sharper than that bounce could tell
+    if (!s.gem) { s.roughness = max(s.roughness, blur); s.coatRough = max(s.coatRough, blur); }${brushed ? '\n    if (blur > 0.0) { s.stretch = 0.0; }' : ''}` : 'let s = surfaceAt(hit, o, d, dist);'}
     // The ordinary budget ends a path at anything but a stone. A path in a
     // diamond makes three to five reflections inside before it finds a
     // facet it can leave by, and one more for every hop off the table on
@@ -908,7 +1020,7 @@ fn radiance(o0: vec3f, d0: vec3f) -> vec3f {
       if (s.fade <= 0.0) { break; }
     }
     // what the surface gives off, counted only where no light sampling reached it
-    if (any(s.emission > vec3f(0.0)) && lastSpecular) { result += throughput * s.emission; }
+    if (any(s.emission > vec3f(0.0)) && lastSpecular) { result += ${tame('throughput * s.emission')}; }
 
     if (s.gem) {
       // a stone: Fresnel decides between the mirror and the way in or out
@@ -944,17 +1056,17 @@ fn radiance(o0: vec3f, d0: vec3f) -> vec3f {
     // direct light at this point — the lights, and the sky by its own
     // distribution, except on a mirror, which finds the sky itself — then a
     // bounce of the surface's choosing
-    result += throughput * directLight(s, v);
-    let mirror = s.roughness < 0.15 && s.metallic > 0.5;
+    result += ${tame('throughput * directLight(s, v)')};
+    let mirror = s.roughness < 0.15 && s.metallic > 0.5${clean ? ' && s.coat < 0.01' : ''};
     skySampled = !mirror && params.skyCount > 0u;
-    if (skySampled) { result += throughput * skyLight(s, v); }
+    if (skySampled) { result += ${tame('throughput * skyLight(s, v)')}; }
     let next = sampleBsdf(s, v);
     if (all(next.weight <= vec3f(0.0))) { break; }
     throughput *= next.weight;
     lastSpecular = next.specular;
     lastPdf = next.pdf;
     skyDir = next.skyDir; skyRough = select(next.skyRough, max(next.skyRough, 0.35), scattered);
-    if (!next.specular) { scattered = true; }
+    if (!next.specular) { scattered = true; ${clean ? `blur = max(blur, ${BLUR} * next.skyRough); ` : ''}}
     if (dot(next.l, s.ng) <= 0.0) { break; }
     o = s.p + s.ng * params.eps;
     d = next.l;
@@ -996,6 +1108,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(output, vec2i(id), vec4f(sum.rgb / sum.a * frame.exposure, 1.0));
 }
 `;
+}
+export const TRACE_WGSL = traceSource();
 
 export interface TraceCamera {
   origin: [number, number, number];
@@ -1053,8 +1167,8 @@ export class PathTracer {
   readonly layout: GPUBindGroupLayout;
   readonly materialLayout: GPUBindGroupLayout;
 
-  /** `mmPerUnit`: millimetres in one world unit, for the step off a surface. */
-  constructor(private ctx: Gpu, frameLayout: GPUBindGroupLayout, private mmPerUnit = 1) {
+  /** `mmPerUnit`: millimetres in one world unit, for the step off a surface. `build`: which of the tracer's builds, see `traceSource`. */
+  constructor(private ctx: Gpu, frameLayout: GPUBindGroupLayout, private mmPerUnit = 1, build: { clean?: boolean; brushed?: boolean } = {}) {
     const { device } = ctx;
     const c = GPUShaderStage.COMPUTE;
     this.materialLayout = device.createBindGroupLayout({
@@ -1083,7 +1197,7 @@ export class PathTracer {
         { binding: 12, visibility: c, texture: { sampleType: 'unfilterable-float' } },
       ],
     });
-    const module = shader(device, TRACE_WGSL, 'path tracer');
+    const module = shader(device, traceSource(build), 'path tracer');
     device.createComputePipelineAsync({
       label: 'path tracer',
       layout: device.createPipelineLayout({ bindGroupLayouts: [frameLayout, this.materialLayout, this.layout] }),

@@ -22,6 +22,8 @@ export interface SceneGroup {
   matrices: Float32Array;
   /** Wear per mesh vertex, if already analysed; computed here otherwise. */
   wear?: Float32Array;
+  /** Work out which way the part's grain runs at each vertex, for a tracer that draws brushed metal; left out unless asked for. */
+  grain?: boolean;
 }
 
 export interface TracedScene {
@@ -31,7 +33,7 @@ export interface TracedScene {
   triangles: Uint32Array;
   /** World-space positions, 3 floats a flat vertex, placement by placement. */
   positions: Float32Array;
-  /** 12 floats a mesh vertex: normal xyz, uv, engrave, enamel, cap, wear, and two spare. */
+  /** 12 floats a mesh vertex: normal xyz, uv, engrave, enamel, cap, wear, and the grain's direction as an octahedral pair, 0 where it was not asked for. */
   attributes: Float32Array;
   /** 4 u32 a group: attribute base, flat base, vertex count, placement base. */
   groups: Uint32Array;
@@ -69,6 +71,7 @@ export function buildScene(groups: SceneGroup[]): TracedScene {
     groupTable.set([attrBase, flatBase, vc, instBase], gi * 4);
     const engrave = engraveCoords(m);
     const wear = g.wear ?? computeWear(m);
+    const grain = g.grain ? grainOf(m) : null;
     for (let v = 0; v < vc; v++) {
       const o = (attrBase + v) * ATTR_STRIDE;
       attributes[o] = m.normals[v * 3]; attributes[o + 1] = m.normals[v * 3 + 1]; attributes[o + 2] = m.normals[v * 3 + 2];
@@ -77,6 +80,7 @@ export function buildScene(groups: SceneGroup[]): TracedScene {
       attributes[o + 7] = m.enamel?.[v] ?? 0;
       attributes[o + 8] = m.cap?.[v] ?? 0;
       attributes[o + 9] = wear[v];
+      if (grain) { attributes[o + 10] = grain[v * 2]; attributes[o + 11] = grain[v * 2 + 1]; }
     }
     for (let i = 0; i < ic; i++) {
       const mat = g.matrices.subarray(i * 16, i * 16 + 16);
@@ -103,6 +107,52 @@ export function buildScene(groups: SceneGroup[]): TracedScene {
 
   const nodes = buildBvh(positions, tri, triangles);
   return { nodes, triangles: tri, positions, attributes, groups: groupTable, inverses, triangleCount: triangles };
+}
+
+/**
+ * The way a part's grain runs at each vertex: up its uv's v, which is the way
+ * the raster path takes it to be brushed. A triangle on its own knows that way
+ * only for itself, and the two halves of a square drawn in to a taper differ by
+ * the lean of its sides, which on a blade brushed all one way is a sawtooth
+ * down the middle of it. So it is gathered at the vertices, by area, and laid
+ * between them. Two floats a vertex, the direction folded onto a square.
+ */
+function grainOf({ positions: p, normals: n, uvs, indices }: PartMesh): Float32Array {
+  const count = p.length / 3;
+  const sum = new Float64Array(count * 3);
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+    const u1 = uvs[b * 2] - uvs[a * 2], v1 = uvs[b * 2 + 1] - uvs[a * 2 + 1];
+    const u2 = uvs[c * 2] - uvs[a * 2], v2 = uvs[c * 2 + 1] - uvs[a * 2 + 1];
+    const det = u1 * v2 - u2 * v1;
+    if (Math.abs(det) < 1e-12) continue;
+    const e1 = [0, 1, 2].map((k) => p[b * 3 + k] - p[a * 3 + k]), e2 = [0, 1, 2].map((k) => p[c * 3 + k] - p[a * 3 + k]);
+    const d = [0, 1, 2].map((k) => (e2[k] * u1 - e1[k] * u2) / det);
+    const area = Math.hypot(e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]);
+    const weight = area / (Math.hypot(d[0], d[1], d[2]) || 1);
+    for (const v of [a, b, c]) {
+      // a grain runs both ways: a triangle that has it backwards adds to it all the same
+      const back = sum[v * 3] * d[0] + sum[v * 3 + 1] * d[1] + sum[v * 3 + 2] * d[2] < 0 ? -1 : 1;
+      for (let k = 0; k < 3; k++) sum[v * 3 + k] += d[k] * weight * back;
+    }
+  }
+  const out = new Float32Array(count * 2);
+  for (let v = 0; v < count; v++) {
+    const nx = n[v * 3], ny = n[v * 3 + 1], nz = n[v * 3 + 2];
+    const flat = (x: number, y: number, z: number) => {
+      const along = x * nx + y * ny + z * nz;
+      return [x - nx * along, y - ny * along, z - nz * along];
+    };
+    let g = flat(sum[v * 3], sum[v * 3 + 1], sum[v * 3 + 2]);
+    // a uv that says nothing, or only what is straight out of the surface: any way will do
+    if (Math.hypot(g[0], g[1], g[2]) < 1e-9) g = Math.abs(nx) < 0.9 ? flat(1, 0, 0) : flat(0, 1, 0);
+    const size = Math.abs(g[0]) + Math.abs(g[1]) + Math.abs(g[2]);
+    const x = g[0] / size, y = g[1] / size;
+    const under = g[2] < 0;
+    out[v * 2] = under ? (1 - Math.abs(y)) * (x < 0 ? -1 : 1) : x;
+    out[v * 2 + 1] = under ? (1 - Math.abs(x)) * (y < 0 ? -1 : 1) : y;
+  }
+  return out;
 }
 
 /** Binned SAH, iterative with an explicit stack; reorders the triangle array in place. */

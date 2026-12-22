@@ -9,58 +9,16 @@
  *
  * A slow machine is made of a quick one by telling the viewer its screen ticks
  * a hundred times faster than it does, so that every frame is late. And what a
- * frame takes, where the viewer decides by it, is said by the test: the suite's
- * other files are on the same GPU, and a frame timed beside them says as much of
- * them. Only the last test has the machine's own times.
+ * frame takes, where the viewer decides by it, is said by the test (`taking`, in
+ * page.ts). Only the last test has the machine's own times.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { compile } from '../../dsl/index';
-import { groupByMesh } from '../../assembly/groups';
-import { Viewer, type Quality, type ViewerOptions } from '../viewer';
+import { describe, expect, it, vi } from 'vitest';
+import type { Viewer } from '../viewer';
 import { economyAt } from '../calibrate';
-import { sketches } from './fixtures';
-
-const W = 320, H = 240;
-const FULL = W * H;
+import { FULL, H, W, page } from './page';
 
 describe('the viewer', () => {
-  let host: HTMLElement;
-  let viewer: Viewer | null = null;
-  const tick = () => new Promise((r) => requestAnimationFrame(r));
-  const until = (what: () => boolean) => vi.waitFor(async () => { await tick(); expect(what()).toBe(true); }, { timeout: 10_000, interval: 5 });
-
-  beforeEach(() => {
-    localStorage.clear();
-    host = document.createElement('div');
-    host.style.width = `${W}px`;
-    host.style.height = `${H}px`;
-    document.body.appendChild(host);
-  });
-  afterEach(() => { viewer?.dispose(); viewer = null; host.remove(); localStorage.clear(); });
-
-  const pieces = () => groupByMesh(compile(sketches.rosette).sketch!.assembly);
-  /** What every frame timed takes from now on, whatever it does; and the last did. */
-  function taking(v: Viewer, ms: number) { v['fence'] = () => Promise.resolve(ms); v['restMs'] = ms; }
-  async function open(quality: Quality, opts: ViewerOptions = {}, ms: number | null = 5): Promise<Viewer> {
-    const v = viewer = await Viewer.create(host, undefined, opts);
-    if (ms !== null) taking(v, ms);
-    await v.renderer.ready;
-    v.setQuality(quality);
-    v.setInstanced(pieces());
-    v.frameBounds(compile(sketches.rosette).sketch!.assembly.bounds());
-    await still(v);
-    return v;
-  }
-  /** Until every bake is in, and a trace apart, nothing has been drawn for a while. */
-  async function still(v: Viewer) {
-    let quiet = 0, drawn = v.frameCount;
-    await until(() => {
-      const traced = v.renderer.tracedPixels > 0;
-      quiet = v.renderer.settling || (!traced && v.frameCount !== drawn) ? 0 : quiet + 1;
-      drawn = v.frameCount;
-      return quiet > 25;
-    });
-  }
+  const { tick, until, open, still, taking, pieces, host } = page();
   /** The ladder put where a slow run leaves it, and told to the renderer as a step is. */
   function stepDown(v: Viewer, scale: number, rung: number) {
     const ladder = v['ladder'];
@@ -89,6 +47,17 @@ describe('the viewer', () => {
     expect(v['ladder'].scale).toBe(0.5);
     expect(v.pacing).toMatchObject({ scale: 1, rung: 0 });
     // and it has come to rest: nothing more is drawn
+    const drawn = v.frameCount;
+    for (let i = 0; i < 20; i++) await tick();
+    expect(v.frameCount).toBe(drawn);
+  });
+
+  it('finds out for itself what it has room for, where nothing was known and nothing more was due', async () => {
+    // come to rest at the size it was moving at, on a machine never measured
+    const v = await open('final', { sharpAtRest: true });
+    await until(() => v.renderer.renderPixels === FULL * 4);
+    // once: what it found out it keeps, and it goes back to rest
+    await still(v);
     const drawn = v.frameCount;
     for (let i = 0; i < 20; i++) await tick();
     expect(v.frameCount).toBe(drawn);
@@ -170,8 +139,8 @@ describe('the viewer', () => {
 
   it('measures the machine as it did, and rests again after', async () => {
     const v = await open('final', { sharpAtRest: true });
-    host.style.width = '800px';
-    host.style.height = '600px';
+    host().style.width = '800px';
+    host().style.height = '600px';
     await until(() => width(v) === 800);
     await still(v);
     const verdict = await v.calibrate();
@@ -185,7 +154,7 @@ describe('the viewer', () => {
     const v = await open('draft', { sharpAtRest: true });
     stepDown(v, 0.5, 0);
     await still(v);
-    host.style.width = '400px';
+    host().style.width = '400px';
     await until(() => width(v) === 400);
     v.setRenderScale(0.5);
     await still(v);

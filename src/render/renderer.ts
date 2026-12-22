@@ -35,7 +35,7 @@ import { bakeOcclusion, orthoFromDirection, type Occlusion } from './occlusion';
 import { PostChain, inverseTonemap, type Film } from './post';
 import type { PathTracer } from './tracer';
 import type { SceneRequest, SceneResponse } from './scene.worker';
-import { ANCHOR_WGSL, GROUND_WGSL, PREPASS_WGSL, pbrSource } from './shaders';
+import { ANCHOR_WGSL, PREPASS_WGSL, TABLE_BAKE_WGSL, groundSource, pbrSource } from './shaders';
 
 const BACKGROUND: [number, number, number] = [0.043, 0.047, 0.055];
 /** The studio preset's mean radiance over the sphere; a loaded photograph is scaled to match it. */
@@ -60,6 +60,13 @@ const MAX_LIGHTS = 48;
 const MAX_LOCAL_SHADOWS = 32;
 const LOCAL_SHADOW_SIZE = 160;
 const LIGHTS_SIZE = 16 + MAX_LIGHTS * 32;
+
+/**
+ * The shadows' taps in the table's finished bake, as a multiple of a frame's.
+ * At a frame's own, a key as wide as a softbox left a shadow of speckles; at
+ * twice, a scatter of them; at four times, none that could be found.
+ */
+const TABLE_BAKE_TAPS = 4;
 
 export type Quality = 'draft' | 'final' | 'traced';
 
@@ -329,6 +336,32 @@ export interface RendererOptions {
    * looks at stones for a living raises it.
    */
   gemBounces?: number;
+  /**
+   * Work out once what the key and the rig throw on the table, whenever they
+   * or the piece move, rather than at every pixel of the table and of every
+   * polished face that shows it. The picture is the one it was, with less
+   * grain in a wide shadow, and a frame of a still piece is cheaper; a frame
+   * in which a light or the piece moved carries the bake. A build of the
+   * shaders, so what does not ask for it compiles what it always did.
+   */
+  bakedTable?: boolean;
+  /**
+   * Trace without the white dots that light found by chance in polished metal
+   * leaves on whatever stands near it, at a small cost in truth: the light a
+   * piece throws on its table has a softer edge than it should, and the
+   * brightest glints are held down. What is seen directly, in the metal or
+   * through a stone, is as it was, but for a glaze over polished metal, which
+   * without this comes out nearly black. A build of the tracer, and off unless
+   * asked for: the raster path is held to the one without.
+   */
+  cleanTrace?: boolean;
+  /**
+   * Trace brushed and spun metal, and a silk table, with their highlights drawn
+   * out across the grain, as the raster path draws them. Without it the tracer
+   * takes them for metal of the same roughness every way. A build of the
+   * tracer, and off unless asked for.
+   */
+  brushedTrace?: boolean;
 }
 
 export class Renderer {
@@ -487,7 +520,7 @@ export class Renderer {
    * moving, a full bake is due, or a bake is landing in chunks — between two
    * of which nothing is dirty, though the next will mark a frame due.
    */
-  get pending() { return this.dirty || this.moving || this.fullBakeDue > 0 || this.baking > 0; }
+  get pending() { return this.dirty || this.moving || this.fullBakeDue > 0 || this.baking > 0 || this.traceDue; }
   /**
    * Whether a bake is queued, due or landing, so that the frames drawn now
    * are on the way to the picture and not yet it: the occlusion, its full
@@ -531,6 +564,14 @@ export class Renderer {
     });
     this.shadowView = this.shadowMap.createView();
     this.shadowDirty = true;
+    if (!this.bakedTable) return;
+    // the disc is as wide as the map's view of the scene to a few parts in a
+    // hundred, so the same side gives the bake the same texel
+    this.tableLight?.destroy();
+    this.tableLight = this.ctx.device.createTexture({
+      size: [size, size], format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING, label: 'table light',
+    });
   }
   private shadowView!: GPUTextureView;
   /** Stands in for the shadow map in the shadow pass's own bind group: a pass may not read the texture it is drawing. */
@@ -569,7 +610,26 @@ export class Renderer {
   /** What a stone's paths are allowed, handed to the tracer when it is made. */
   private readonly gemBounces: number;
 
+  /** Whether the light on the table is baked; see `RendererOptions.bakedTable`. */
+  private readonly bakedTable: boolean;
+  private readonly traceBuild: { clean: boolean; brushed: boolean };
+  /** What reaches the table over the disc, as large as the key's shadow map, whose texel it matches; null unless the table is baked. */
+  private tableLight: GPUTexture | null = null;
+  private tableLightDirty = false;
+  /** Whether what is in it was baked in a hurry, while something was moving, and is still to be finished. */
+  private tableLightRough = false;
+  private tableBakePipeline!: GPUComputePipeline;
+  private tableBakeLayout: GPUBindGroupLayout | null = null;
+  /** The frame as the table's bake is given it, and the group that reads everything but the map being written. */
+  private tableFrameBuffer: GPUBuffer | null = null;
+  private tableFrameBind: GPUBindGroup | null = null;
+  private dummyTableLightView: GPUTextureView | null = null;
+  /** How many times the table's light has been worked out. */
+  tableBakes = 0;
+
   constructor(ctx: Gpu, opts: RendererOptions = {}) {
+    this.bakedTable = opts.bakedTable ?? false;
+    this.traceBuild = { clean: opts.cleanTrace ?? false, brushed: opts.brushedTrace ?? false };
     this.gemBounces = Math.max(1, Math.round(opts.gemBounces ?? 6));
     this.ctx = ctx;
     const { device } = ctx;
@@ -613,6 +673,8 @@ export class Renderer {
         { binding: 12, visibility: both, buffer: { type: 'uniform' } },
         { binding: 13, visibility: both, texture: {} },
         { binding: 14, visibility: both, texture: { sampleType: 'unfilterable-float' } },
+        // and the light on it, where it is baked
+        ...(this.bakedTable ? [{ binding: 15, visibility: both, texture: {} }] : []),
       ],
     });
     this.materialLayout = device.createBindGroupLayout({
@@ -737,8 +799,8 @@ export class Renderer {
     // reflection was measured saving nothing, and compiling it out saves
     // about six milliseconds a megapixel. They compile in parallel with
     // everything else, so the second costs no wall-clock at startup.
-    const pbr = shader(device, pbrSource({ reflectTable: true }), 'pbr');
-    const pbrFlat = shader(device, pbrSource({ reflectTable: false }), 'pbr, table by the probe');
+    const pbr = shader(device, pbrSource({ reflectTable: true, bakedTable: this.bakedTable }), 'pbr');
+    const pbrFlat = shader(device, pbrSource({ reflectTable: false, bakedTable: this.bakedTable }), 'pbr, table by the probe');
     const pbrPipelineDesc = (ms: GPUMultisampleState, module = pbr): GPURenderPipelineDescriptor => ({
       label: 'pbr',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.materialLayout] }),
@@ -773,7 +835,7 @@ export class Renderer {
     // reading, so it keeps the full shader whatever the ladder is doing
     later(device.createRenderPipelineAsync({ ...pbrPipelineDesc({ count: 1 }), label: 'pbr probe' }), (p) => { this.pbrProbePipeline = p; });
 
-    const ground = shader(device, GROUND_WGSL, 'ground');
+    const ground = shader(device, groundSource({ bakedTable: this.bakedTable }), 'ground');
     const groundPipelineDesc = (ms: GPUMultisampleState): GPURenderPipelineDescriptor => ({
       label: 'ground',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.groundLayout] }),
@@ -801,6 +863,24 @@ export class Renderer {
       primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     }), (p) => { this.groundDepthPipeline = p; });
+
+    if (this.bakedTable) {
+      this.tableFrameBuffer = device.createBuffer({ label: 'table light frame', size: FRAME_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.dummyTableLightView = device.createTexture({ label: 'no table light', size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+      this.tableBakeLayout = device.createBindGroupLayout({
+        label: 'table light',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba16float', access: 'write-only' } },
+        ],
+      });
+      waits.push(device.createComputePipelineAsync({
+        label: 'table light',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.tableBakeLayout] }),
+        compute: { module: shader(device, TABLE_BAKE_WGSL, 'table light'), entryPoint: 'main' },
+      }).then((p) => { this.tableBakePipeline = p; }));
+    }
 
     const anchor = shader(device, ANCHOR_WGSL, 'anchors');
     later(device.createRenderPipelineAsync({
@@ -1069,6 +1149,7 @@ export class Renderer {
       c ? c.size : 1, c ? c.slope : 0, 0, 0,
     ]));
     this.cushionDirty = true;
+    this.tableLightDirty = true;
     // the tracer reads the table's record and the cushion: a new table is a new scene to it
     this.tracer?.reset();
     this.dirty = true;
@@ -1105,6 +1186,7 @@ export class Renderer {
     // asking for traced quality again is another go at fetching the tracer,
     // where a first attempt failed; between the two, nothing is retried
     if (q === 'traced') this.traceLoadFailed = false;
+    if (!this.posed) this.stillTraced = false;
     this.applySize();
     if (this.groups.length && this.envSamples) this.bakeQueued = true;
     this.dirty = true;
@@ -1329,6 +1411,81 @@ export class Renderer {
   /** Pixels the last frame traced; 0 where it was drawn in raster, or not drawn. */
   tracedPixels = 0;
 
+  /** Whether a still view is with the tracer, for as long as nothing changes; see `traceStill`. */
+  get tracing() { return this.stillTraced; }
+  private stillTraced = false;
+  /** Samples a still view given to the tracer has before it is drawn: until then a frame traces and leaves the target alone. */
+  traceFrom = 1;
+  /** Whether a still view given to the tracer has samples yet to come. */
+  private get traceDue() { return this.stillTraced && !this.tracer?.done; }
+
+  /**
+   * Whether the tracer would draw what is on the screen: there is a scene, and
+   * nothing over it that a trace leaves out, as it does the marks of the
+   * anchors, the dimming round a selection, the focus helper and the debug
+   * views.
+   */
+  get traceable() {
+    return this.groups.length > 0 && this.occlusion !== null && !this.selecting && !this.anchorCount && !this.focusHelper && this.debugMode === 0;
+  }
+  /** Whether a sample could be taken this moment. What is missing for one is asked for: the module, the pipeline, the scene. */
+  traceReady(): boolean {
+    const tracer = this.ensureTracer();
+    return !!tracer && tracer.compiled && !!this.traceMaterialBind && !!this.frameBind && !this.sceneBuilding && tracer.hasScene;
+  }
+  /**
+   * Give a still view to the tracer, whatever the quality, or take it back.
+   *
+   * Traced quality shows a trace from its first sample and goes on doing so
+   * whatever moves. This is for a view that has a good raster frame up
+   * already: that is left on the target until the trace has `traceFrom`
+   * samples, and the first change of any kind ends it, with the raster frame
+   * drawn in the same call to `render`. Given while a frame is due, or with
+   * nothing to sample yet, it is not taken; returns whether it was.
+   */
+  traceStill(on: boolean): boolean {
+    if (on === this.stillTraced || this.posed) return this.stillTraced;
+    if (on && (this.dirty || this.moving || !this.traceReady())) return false;
+    this.stillTraced = on;
+    // a trace has its own samples to a pixel, and no use for the supersample
+    this.applySize();
+    this.dirty = !on;
+    return on;
+  }
+
+  /** The target's own size, kept while a picture of another is being traced; null while none is. */
+  private posed: { width: number; height: number } | null = null;
+  /**
+   * Trace a picture `width` by `height`, whatever the quality, and draw it once
+   * it has `samples`: until `endPicture`, `render` adds to it and asks for no
+   * target before that. It is of the piece alone, without the marks a page
+   * lays over it. A change made meanwhile begins it again, and it is never
+   * drawn in raster. Wants `traceReady`; returns whether it was begun.
+   */
+  tracePicture(width: number, height: number, samples: number): boolean {
+    if (this.posed || !this.groups.length || !this.traceReady()) return false;
+    this.posed = { width: this.width, height: this.height };
+    this.stillTraced = true;
+    this.traceFrom = Math.min(samples, this.tracer!.maxSamples);
+    this.setSize(width, height);
+    this.tracer!.reset();
+    return true;
+  }
+  /** Back to the size and the frames there were before the picture; a frame is due. */
+  endPicture() {
+    if (!this.posed) return;
+    const { width, height } = this.posed;
+    this.posed = null;
+    this.stillTraced = false;
+    this.traceFrom = 1;
+    this.width = width;
+    this.height = height;
+    this.applySize();
+  }
+  /** Whether the tracer cannot be had: its download failed. Asked again, `retryTracer` tries again. */
+  get tracerMissing() { return this.traceLoadFailed; }
+  retryTracer() { this.traceLoadFailed = false; }
+
   private ensureTracer(): PathTracer | null {
     const mod = this.traceModule;
     if (!mod || !this.bvhModule) {
@@ -1336,13 +1493,13 @@ export class Renderer {
       return null;
     }
     if (!this.tracer) {
-      this.tracer = new mod.PathTracer(this.ctx, this.frameLayout, this.mmPerUnit);
+      this.tracer = new mod.PathTracer(this.ctx, this.frameLayout, this.mmPerUnit, this.traceBuild);
       this.tracer.gemBounces = this.gemBounces;
       if (this.envSamples) this.tracer.setSky(skyDistribution(this.envSamples).cdf, this.envSamples.size);
     }
     if (this.traceSceneStale && this.groups.length) {
       this.traceSceneStale = false;
-      const groups = this.groups.map((g) => ({ mesh: g.source.mesh, matrices: g.source.matrices.subarray(0, g.drawCount * 16), wear: wearOf(g.source.mesh, this.mm(0.6)) }));
+      const groups = this.groups.map((g) => ({ mesh: g.source.mesh, matrices: g.source.matrices.subarray(0, g.drawCount * 16), wear: wearOf(g.source.mesh, this.mm(0.6)), grain: this.traceBuild.brushed }));
       const token = ++this.sceneToken;
       const worker = this.ensureSceneWorker();
       if (worker) {
@@ -1613,7 +1770,7 @@ export class Renderer {
     this.camera.aspect = w / h;
     // final supersamples only once the view is still: four times the pixels
     // is for looking at, not for orbiting through
-    const ss = this.quality === 'final' && !this.moving && this.economy.supersample && w * h * Renderer.SUPERSAMPLE ** 2 <= Renderer.PIXEL_BUDGET * 2 ? Renderer.SUPERSAMPLE : 1;
+    const ss = this.quality === 'final' && !this.moving && !this.stillTraced && this.economy.supersample && w * h * Renderer.SUPERSAMPLE ** 2 <= Renderer.PIXEL_BUDGET * 2 ? Renderer.SUPERSAMPLE : 1;
     this.post.resize(w, h, ss);
     this.ao.resize(this.post.renderWidth, this.post.renderHeight);
     // the occlusion texture is new: the frame group must point at it
@@ -1643,8 +1800,9 @@ export class Renderer {
       this.fullBakeDue = 0;
       if (this.groups.length && this.envSamples && this.quality !== 'draft') this.bakeOcclusion(true);
     }
+    if (this.stillTraced && !this.posed && (this.dirty || moving)) this.traceStill(false);
     // nothing to draw when nothing has changed: the GPU idles
-    if (!this.dirty && !moving) return false;
+    if (!this.dirty && !moving && !this.traceDue) return false;
     this.dirty = false;
     if (this.sunRebakeDue) {
       // in daylight the sky is re-baked round the moved sun once the slider has stopped
@@ -1766,6 +1924,7 @@ export class Renderer {
         }
         pass.end();
       });
+      this.tableLightDirty = true;
     }
     if (this.localShadowDirty && this.lightList.length && this.faceBinds.length) {
       this.localShadowDirty = false;
@@ -1797,9 +1956,20 @@ export class Renderer {
       }
       downPass.end();
       this.cushion.bake(encoder, this.cushionDepthView, this.occlusion.groundCentre, this.occlusion.groundRadius, { ...cushionShape, puff: this.mm(cushionShape.puff) }, this.mmPerUnit);
+      this.tableLightDirty = true;
+    }
+    // the probe waits for a change to stop, and the table's light is finished
+    // with it: until then a light being dragged is baked at a frame's own taps,
+    // which costs no more than the frame it saves them in
+    const changing = this.probeDirty && performance.now() < this.probeDue;
+    // after the shadows and the cushion it is worked out from, and before the probe, which shows it
+    if (this.tableFrameBind && this.occlusion && (this.tableLightDirty || (this.tableLightRough && !changing))) {
+      this.tableLightDirty = false;
+      this.tableLightRough = changing;
+      this.bakeTableLight(encoder, frame);
     }
 
-    if (this.probeDirty && performance.now() < this.probeDue) {
+    if (changing) {
       // not yet: come back for it once the slider has stopped
       this.dirty = true;
     } else if (this.probeDirty && this.groups.length && this.occlusion && this.probeBinds.length) {
@@ -1814,21 +1984,31 @@ export class Renderer {
 
     // traced quality: while the view is still, a sample a frame into the
     // accumulation and the mean through the film; while it moves, the raster path
-    if (this.quality === 'traced' && !moving && this.groups.length && this.occlusion) {
+    if ((this.quality === 'traced' || this.stillTraced) && (!moving || this.posed) && this.groups.length && this.occlusion) {
       if (this.traceFrameStep(encoder, frame)) {
-        this.post.finish(encoder, target(), {
-          bloom: this.bloom, raw: this.debugMode > 0, film: this.film,
-          focus: this.focusDistance, dof: 0, subject: this.subjectDistance, peaking: this.focusHelper,
-        });
+        const shown = !this.stillTraced || this.traceSamples >= this.traceFrom;
+        if (shown) {
+          this.post.finish(encoder, target(), {
+            bloom: this.bloom, raw: this.debugMode > 0 && !this.posed, film: this.film,
+            focus: this.focusDistance, dof: 0, subject: this.subjectDistance, peaking: this.focusHelper && !this.posed,
+          });
+        }
         device.queue.submit([encoder.finish()]);
-        this.dirty = !this.tracer!.done;
-        return true;
+        // a still view given to the tracer says for itself that there is more to come, so that a frame due for any other reason is told apart
+        if (!this.stillTraced || this.posed) this.dirty = !this.tracer!.done;
+        return shown;
       }
       if (this.tracer?.done) {
         // nothing more to add: the last frame stands
         device.queue.submit([encoder.finish()]);
         return false;
       }
+    }
+
+    // a piece changed under a picture is being made ready again, or is gone: the picture has nothing else to show
+    if (this.posed) {
+      device.queue.submit([encoder.finish()]);
+      return false;
     }
 
     if (this.contactDrawn && this.ao.depthView) {
@@ -1919,7 +2099,7 @@ export class Renderer {
   private rebuildFrameBind() {
     const env = this.environment;
     if (!env) return;
-    const entries = (buffer: GPUBuffer, shadow: GPUTextureView, local = this.localShadowView, probe = this.probeView, ao = this.ao.view ?? this.dummyAoView, rig = this.rigShadowView): GPUBindGroupEntry[] => [
+    const entries = (buffer: GPUBuffer, shadow: GPUTextureView, local = this.localShadowView, probe = this.probeView, ao = this.ao.view ?? this.dummyAoView, rig = this.rigShadowView, table = this.tableLight?.createView()): GPUBindGroupEntry[] => [
       { binding: 0, resource: { buffer } },
       { binding: 1, resource: env.specular.createView({ dimension: 'cube' }) },
       { binding: 2, resource: env.brdf.createView() },
@@ -1935,8 +2115,12 @@ export class Renderer {
       { binding: 12, resource: { buffer: this.groundBuffer } },
       { binding: 13, resource: this.occlusion?.ground.createView() ?? this.dummyGroundView },
       { binding: 14, resource: this.cushion.height.createView() },
+      ...(table ? [{ binding: 15, resource: table }] : []),
     ];
     this.frameBind = this.ctx.device.createBindGroup({ label: 'frame', layout: this.frameLayout, entries: entries(this.frameBuffer, this.shadowView) });
+    if (this.tableFrameBuffer) {
+      this.tableFrameBind = this.ctx.device.createBindGroup({ label: 'table light frame', layout: this.frameLayout, entries: entries(this.tableFrameBuffer, this.shadowView, this.localShadowView, this.dummyProbeView, this.dummyAoView, this.rigShadowView, this.dummyTableLightView!) });
+    }
     const none = this.dummyRigShadowView;
     this.shadowFrameBind = this.ctx.device.createBindGroup({ label: 'shadow frame', layout: this.frameLayout, entries: entries(this.shadowFrameBuffer, this.dummyShadowView, this.dummyLocalShadowView, this.probeView, this.ao.view ?? this.dummyAoView, none) });
     this.rigFrameBinds = this.rigFrameBuffers.map((b, i) => this.ctx.device.createBindGroup({ label: `rig frame ${i}`, layout: this.frameLayout, entries: entries(b, this.dummyShadowView, this.dummyLocalShadowView, this.probeView, this.ao.view ?? this.dummyAoView, none) }));
@@ -2116,6 +2300,27 @@ export class Renderer {
    * inside shows in its outside and the table in the piece in the table.
    * Alpha is left at zero where a face saw only sky.
    */
+  private bakeTableLight(encoder: GPUCommandEncoder, frame: Float32Array) {
+    const { device } = this.ctx;
+    const tf = new Float32Array(frame);
+    if (!this.tableLightRough) tf[68] = TABLE_BAKE_TAPS;
+    device.queue.writeBuffer(this.tableFrameBuffer!, 0, tf);
+    const pass = encoder.beginComputePass({ label: 'table light' });
+    pass.setPipeline(this.tableBakePipeline);
+    pass.setBindGroup(0, this.tableFrameBind!);
+    pass.setBindGroup(1, device.createBindGroup({
+      layout: this.tableBakeLayout!,
+      entries: [
+        { binding: 0, resource: { buffer: this.groundBuffer } },
+        { binding: 1, resource: this.cushion.height.createView() },
+        { binding: 2, resource: this.tableLight!.createView() },
+      ],
+    }));
+    pass.dispatchWorkgroups(Math.ceil(this.tableLight!.width / 8), Math.ceil(this.tableLight!.height / 8));
+    pass.end();
+    this.tableBakes++;
+  }
+
   private bakeProbe(encoder: GPUCommandEncoder, frame: Float32Array) {
     // the last bake's filter buffers have been submitted by now; this bake's are kept until the next
     for (const f of this.probeFilters) f.dispose();

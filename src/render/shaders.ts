@@ -219,6 +219,62 @@ fn localShadowAt(light: Light, p: vec3f, n: vec3f) -> f32 {
 @group(0) @binding(6) var shadowSampler: sampler_comparison;
 `;
 
+/**
+ * The rig's sum over its lights, with how much of each arrives left open:
+ * looked up in the light's own shadow map, or read from what was baked over
+ * the table. `given` is the last parameter, and what `shadow` works from.
+ */
+const rigSum = (name: string, given: string, shadow: string) => `fn ${name}(n: vec3f, v: vec3f, world: vec3f, f0: vec3f, roughness: f32, ${given}) -> RigLit {
+  var out: RigLit;
+  out.diffuse = vec3f(0.0);
+  out.specular = vec3f(0.0);
+  let count = i32(frame.rigCount);
+  for (var i = 0; i < count; i++) {
+    let l = frame.rig[i];
+    if (l.strength <= 0.0) { continue; }
+    // where the light is, how big it looks from here, and how much of it
+    // reaches: a disc in the sky is all three at once and a lamp is not
+    var dir = l.dir;
+    var size = l.size;
+    var strength = l.strength;
+    var bias = frame.shadowBias;
+    if (l.lamp > 0.5) {
+      let to = l.pos - world;
+      let dist = max(length(to), 1e-4);
+      if (dist > l.reach) { continue; }
+      dir = to / dist;
+      let cone = smoothstep(l.cosOuter, l.cosInner, dot(-dir, l.dir));
+      if (cone <= 0.0) { continue; }
+      // the lamp's own width, as an angle from here: near it the penumbra is
+      // wide, far off it is a point, which is what a real lamp does and what
+      // the blocker search below is already built to use
+      size = atan(l.size / dist);
+      // A window that takes the light to nothing exactly at its reach, so a
+      // lamp has an end rather than a tail running to the horizon — but one
+      // that holds full until three quarters of the way there. A window that
+      // starts closing at the lamp itself dims the very thing it is aimed
+      // at: at a reach of two and a half times the aim distance it took a
+      // third of the light off the piece, which reads as a weak lamp and is
+      // an arbitrary one.
+      let window = clamp((1.0 - dist / l.reach) / 0.25, 0.0, 1.0);
+      strength = l.strength * cone * window / (dist * dist);
+      // A perspective map's depth is packed toward the lamp, so the bias the
+      // sky's orthographic maps use is worth some world units close in and
+      // some tens of them further out. Left unconverted it is not a bias at
+      // all: it lifts the whole shadow off the table, and the piece throws
+      // nothing while the tracer says it should.
+      bias = l.depthScale / (dist * dist);
+    }
+    var lit = 1.0;
+    if (frame.shadowOn > 0.5) { lit = ${shadow}; }
+    if (lit <= 0.0) { continue; }
+    out.diffuse += discDiffuse(n, dir, size, strength) * l.colour * lit;
+    out.specular += discSpecular(n, v, f0, roughness, dir, size, l.colour, strength) * lit;
+  }
+  return out;
+}
+`;
+
 export const COMMON = `
 // about Z, because that is the environment's up
 fn spinZ(a: f32) -> mat3x3f {
@@ -398,56 +454,7 @@ fn discDiffuse(n: vec3f, dir: vec3f, size: f32, strength: f32) -> f32 {
  * takes as straight up.
  */
 struct RigLit { diffuse: vec3f, specular: vec3f };
-fn rigAt(n: vec3f, v: vec3f, world: vec3f, f0: vec3f, roughness: f32, shadowN: vec3f) -> RigLit {
-  var out: RigLit;
-  out.diffuse = vec3f(0.0);
-  out.specular = vec3f(0.0);
-  let count = i32(frame.rigCount);
-  for (var i = 0; i < count; i++) {
-    let l = frame.rig[i];
-    if (l.strength <= 0.0) { continue; }
-    // where the light is, how big it looks from here, and how much of it
-    // reaches: a disc in the sky is all three at once and a lamp is not
-    var dir = l.dir;
-    var size = l.size;
-    var strength = l.strength;
-    var bias = frame.shadowBias;
-    if (l.lamp > 0.5) {
-      let to = l.pos - world;
-      let dist = max(length(to), 1e-4);
-      if (dist > l.reach) { continue; }
-      dir = to / dist;
-      let cone = smoothstep(l.cosOuter, l.cosInner, dot(-dir, l.dir));
-      if (cone <= 0.0) { continue; }
-      // the lamp's own width, as an angle from here: near it the penumbra is
-      // wide, far off it is a point, which is what a real lamp does and what
-      // the blocker search below is already built to use
-      size = atan(l.size / dist);
-      // A window that takes the light to nothing exactly at its reach, so a
-      // lamp has an end rather than a tail running to the horizon — but one
-      // that holds full until three quarters of the way there. A window that
-      // starts closing at the lamp itself dims the very thing it is aimed
-      // at: at a reach of two and a half times the aim distance it took a
-      // third of the light off the piece, which reads as a weak lamp and is
-      // an arbitrary one.
-      let window = clamp((1.0 - dist / l.reach) / 0.25, 0.0, 1.0);
-      strength = l.strength * cone * window / (dist * dist);
-      // A perspective map's depth is packed toward the lamp, so the bias the
-      // sky's orthographic maps use is worth some world units close in and
-      // some tens of them further out. Left unconverted it is not a bias at
-      // all: it lifts the whole shadow off the table, and the piece throws
-      // nothing while the tracer says it should.
-      bias = l.depthScale / (dist * dist);
-    }
-    var lit = 1.0;
-    if (frame.shadowOn > 0.5) { lit = discShadow(world, shadowN, l.viewProj, size, i, bias); }
-    if (lit <= 0.0) { continue; }
-    out.diffuse += discDiffuse(n, dir, size, strength) * l.colour * lit;
-    out.specular += discSpecular(n, v, f0, roughness, dir, size, l.colour, strength) * lit;
-  }
-  return out;
-}
-
+${rigSum('rigAt', 'shadowN: vec3f', 'discShadow(world, shadowN, l.viewProj, size, i, bias)')}
 /**
  * What the local lights add at a point: a diffuse body lit by each, and a
  * highlight from each as a small sphere of light (the key's own
@@ -1591,7 +1598,23 @@ fn domeAt(local: vec2f) -> f32 {
 
 `;
 
-export const TABLE_LIT = `
+/**
+ * The table's shading, in one of two builds.
+ *
+ * As it is unless a page asks, the light that reaches the table from the key
+ * and the rig is looked up in their shadow maps at every point shaded, which
+ * is most of what the table costs, on the table and again in every polished
+ * face that shows it. None of it depends on who is looking. `baked` reads it
+ * from a map laid over the disc instead: the key in the first channel and the
+ * rig's three lights in the rest, written by `TABLE_BAKE_WGSL`.
+ */
+const tableLit = (baked: boolean) => {
+  const keyLit = baked ? 'arrived.x' : 'keyShadowAt(world, vec3f(0.0, 0.0, 1.0))';
+  const rig = baked ? 'rigArrived' : 'rigAt';
+  const rigLit = baked ? 'arrived.yzw' : 'vec3f(0.0, 0.0, 1.0)';
+  return `${baked ? `
+@group(0) @binding(15) var tableLight: texture_2d<f32>;
+${rigSum('rigArrived', 'arrived: vec3f', 'arrived[i]')}` : ''}
 /**
  * The table, lit, at a point of the disc: its surface, the cushion's shape
  * and fold, the sky's light under the baked occlusion, the key and the rig
@@ -1637,13 +1660,13 @@ fn tableLit(world: vec3f, local: vec2f, v: vec3f, contact: f32, foot: f32, expos
   let irradiance = irradianceAt(n, world);
   // each light carries its own shadow: the sky's the baked occlusion, the
   // key's its shadow map — the key doesn't darken where the sky can't reach
-  let keyLit = keyShadowAt(world, vec3f(0.0, 0.0, 1.0));
+${baked ? '  let arrived = textureSampleLevel(tableLight, linearSampler, local * 0.5 + 0.5, 0.0);\n' : ''}  let keyLit = ${keyLit};
   var key = keyDiffuse(n) * frame.keyColour * keyLit;
   var rig: RigLit;
   rig.diffuse = vec3f(0.0);
   rig.specular = vec3f(0.0);
   if (frame.rigCount > 0.0) {
-    rig = rigAt(n, v, world, vec3f(0.04), clamp(surface.roughness, 0.05, 1.0), vec3f(0.0, 0.0, 1.0));
+    rig = ${rig}(n, v, world, vec3f(0.04), clamp(surface.roughness, 0.05, 1.0), ${rigLit});
     key += rig.diffuse;
   }
   // dust: a cloth on a bench gathers it, a sparse scatter of pale flecks that
@@ -1693,7 +1716,7 @@ fn tableLit(world: vec3f, local: vec2f, v: vec3f, contact: f32, foot: f32, expos
     // the table the cushion sits on: a dark matte, lit as the matte table is
     let matte = max(ground.background, vec3f(0.04, 0.04, 0.043));
     var flatKey = keyDiffuse(vec3f(0.0, 0.0, 1.0)) * frame.keyColour * keyLit;
-    if (frame.rigCount > 0.0) { flatKey += rigAt(vec3f(0.0, 0.0, 1.0), v, world, vec3f(0.04), 1.0, vec3f(0.0, 0.0, 1.0)).diffuse; }
+    if (frame.rigCount > 0.0) { flatKey += ${rig}(vec3f(0.0, 0.0, 1.0), v, world, vec3f(0.04), 1.0, ${rigLit}).diffuse; }
     let flat = matte * (irradianceAt(vec3f(0.0, 0.0, 1.0), world) * ao + flatKey) * exposure;
     lit = mix(flat, lit, cushion);
   }
@@ -1702,6 +1725,8 @@ fn tableLit(world: vec3f, local: vec2f, v: vec3f, contact: f32, foot: f32, expos
   return colour;
 }
 `;
+};
+export const TABLE_LIT = tableLit(false);
 
 /**
  * How the piece is shaded, as source for one permutation of it.
@@ -1714,11 +1739,11 @@ fn tableLit(world: vec3f, local: vec2f, v: vec3f, contact: f32, foot: f32, expos
  * Everything that varies per frame stays a uniform; only what the ladder
  * gives up for the session belongs here.
  */
-export function pbrSource({ reflectTable = true }: { reflectTable?: boolean } = {}): string {
-  return `const REFLECT_TABLE: bool = ${reflectTable};\n` + PBR_WGSL;
+export function pbrSource({ reflectTable = true, bakedTable = false }: { reflectTable?: boolean; bakedTable?: boolean } = {}): string {
+  return `const REFLECT_TABLE: bool = ${reflectTable};\n` + pbrBody(bakedTable);
 }
 
-export const PBR_WGSL = `
+const pbrBody = (bakedTable: boolean) => `
 ${FRAME_STRUCT}
 ${COMMON}
 ${MATERIAL_STRUCT}
@@ -1729,7 +1754,7 @@ ${GROUND_STRUCT}
 @group(0) @binding(14) var cushionHeight: texture_2d<f32>;
 ${CUSHION_FIELD}
 ${TABLE_SURFACES}
-${TABLE_LIT}
+${tableLit(bakedTable)}
 
 /**
  * What is seen in direction dir from p, with the table met exactly. The
@@ -1869,8 +1894,10 @@ fn tangentFrame(n: vec3f, p: vec3f, uv: vec2f) -> mat3x3f {
 ${MATERIAL_FIELDS}
 ${PBR_MAIN}
 `;
+export const PBR_WGSL = pbrBody(false);
 
-export const GROUND_WGSL = `
+/** The table itself, its light looked up or read from the bake as `tableLit` says. */
+export const groundSource = ({ bakedTable = false }: { bakedTable?: boolean } = {}) => `
 ${FRAME_STRUCT}
 ${COMMON}
 ${GROUND_STRUCT}
@@ -1879,7 +1906,7 @@ ${GROUND_STRUCT}
 ${CUSHION_FIELD}
 ${TABLE_SURFACES}
 @group(1) @binding(1) var shadow: texture_2d<f32>;
-${TABLE_LIT}
+${tableLit(bakedTable)}
 
 struct VsOut { @builtin(position) clip: vec4f, @location(0) local: vec2f, @location(1) world: vec3f };
 
@@ -1904,6 +1931,55 @@ struct VsOut { @builtin(position) clip: vec4f, @location(0) local: vec2f, @locat
   // distance to the eye for the depth of field pass, negated: the table
   // marks itself so it can be kept no sharper than the piece on it
   return vec4f(colour, -length(in.world - frame.cameraPos));
+}
+`;
+export const GROUND_WGSL = groundSource();
+
+/**
+ * What reaches the table from the key and from each light of the rig, over the
+ * whole disc: the key in the first channel, the rig's three in the rest.
+ *
+ * It asks the shadow maps exactly what the table asked them for itself, at the
+ * height the cushion stands there, so the picture is the one it was. Only the
+ * frame it is handed differs, in asking for more taps: this is worked out once
+ * and looked at for as long as nothing moves, so the grain the taps leave in a
+ * wide penumbra can be paid down here where a frame could not afford to. A
+ * lamp's width and its bias, from where the point is, are as `rigAt` has them;
+ * the test that draws a lamp both ways holds the two to each other.
+ */
+export const TABLE_BAKE_WGSL = `
+${FRAME_STRUCT}
+${COMMON}
+${GROUND_STRUCT}
+@group(1) @binding(0) var<uniform> ground: Ground;
+@group(1) @binding(1) var cushionHeight: texture_2d<f32>;
+@group(1) @binding(2) var arrived: texture_storage_2d<rgba16float, write>;
+${CUSHION_FIELD}
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = vec2f(textureDimensions(arrived));
+  let local = (vec2f(id.xy) + 0.5) / size * 2.0 - 1.0;
+  var lit = vec4f(1.0);
+  // the table has faded to the page by the disc's rim, and past it nothing is read
+  if (length(local) < 1.0 + 4.0 / size.x) {
+    let lift = select(0.0, heightAt(local * 0.5 + 0.5), ground.puff > 0.0);
+    let world = ground.centre + vec3f(local * ground.radius, lift);
+    let up = vec3f(0.0, 0.0, 1.0);
+    lit.x = keyShadowAt(world, up);
+    if (frame.shadowOn > 0.5) {
+      for (var i = 0; i < i32(frame.rigCount); i++) {
+        let l = frame.rig[i];
+        var size = l.size;
+        var bias = frame.shadowBias;
+        if (l.lamp > 0.5) {
+          let dist = max(length(l.pos - world), 1e-4);
+          size = atan(l.size / dist);
+          bias = l.depthScale / (dist * dist);
+        }
+        lit[i + 1] = discShadow(world, up, l.viewProj, size, i, bias);
+      }
+    }
+  }
+  textureStore(arrived, id.xy, lit);
 }
 `;
 

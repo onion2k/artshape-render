@@ -124,7 +124,19 @@ four times slower) are pure in `src/render/calibrate.ts` and tested in
 `calibrate.test.ts`; the fenced timing itself is not. The film's grain is held
 to a flat page (`film.gpu.test.ts`), and to v0.51.0's own pixels where it was
 not asked to move; a frame of several bands is held to the bit to the same
-samples taken one a frame (`trace.gpu.test.ts`). The renderer under it has
+samples taken one a frame (`trace.gpu.test.ts`).
+
+What a still page may ask for has a file each. `bakedtable.gpu.test.ts` holds
+the baked table to the frame that works it out, after each thing that can
+change it, and to the tracer in a wide shadow. `cleantrace.gpu.test.ts` counts
+the dots and holds the light left when they are gone, a glaze over polished
+metal among it; `brushed.gpu.test.ts` the streak, its turning with the part,
+and that no light is made or lost from above or from low down either way of
+the grain. `stilltrace.gpu.test.ts` holds when a trace is shown, that it comes
+in by steps over the frame that is on the screen, and what it leaves alone;
+`picture.gpu.test.ts` what is in a picture, that the page is as it was, and
+that it can be called off. `page.ts` is the page they share with
+`viewer.gpu.test.ts`. The renderer under the viewer has
 one headless test (`src/render/__tests__/renderer.gpu.test.ts`, under
 `npm run test:gpu`): a device with no canvas, the rosette sketch, a frame
 into a texture, and its pixels read back — the piece is at the centre and

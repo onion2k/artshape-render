@@ -298,6 +298,8 @@ export class Rest {
   }
   /** Another piece, or another quality: what the last one cost says nothing of it. */
   forget() { this.whole = null; this.cut = null; }
+  /** Whether a frame of this piece at rest has been timed. */
+  get known() { return this.whole !== null || this.cut !== null; }
 
   /**
    * What to stand at: `mpx` million pixels at full scale, supersampled if it
@@ -313,6 +315,58 @@ export class Rest {
     const cut = this.cut ?? cost;
     const fits = cut === null ? work.scale : Math.sqrt(work.budget / (cut * mpx));
     return { scale: Math.min(1, Math.max(work.scale, fits)), supersample: false, whole: false };
+  }
+}
+
+/**
+ * When a view at rest is given to the tracer, when what it has is worth
+ * showing, and when to stop waiting for it.
+ *
+ * The frame a still view stands at is the raster path's best, and a trace is a
+ * better one only once it has settled: its first samples are a snow of dots.
+ * So nothing of it is shown until it has `SHOWN`, and then it comes in over the
+ * frame it takes the place of, since the two are the same view lit by two
+ * different reckonings and one cut to the other is a flash.
+ *
+ * And a machine that would take a quarter of a minute to get that far is not
+ * asked to. It would be running flat out for a picture nobody has waited for.
+ */
+export class StillTrace {
+  /** Milliseconds the still frame stands before the tracer is given the view: a hand that has let go to look often goes on. */
+  static readonly AFTER = 300;
+  /** Samples a trace has before any of it is shown. */
+  static readonly SHOWN = 64;
+  /** Milliseconds it takes to come in. */
+  static readonly FADE = 350;
+  /** Milliseconds before how fast it is going is thought to say anything. */
+  static readonly TRIAL = 2500;
+  /** The longest the first of it may take to be ready to show, in milliseconds. */
+  static readonly PATIENCE = 15_000;
+
+  private begunAt = 0;
+  private shownAt = 0;
+  /** Whether this piece has been found too slow to trace here. */
+  gaveUp = false;
+
+  /** Whether to begin: `standingSince` is when the still frame was drawn, 0 where it has not been. */
+  due(now: number, standingSince: number): boolean {
+    return !this.gaveUp && standingSince > 0 && now - standingSince >= StillTrace.AFTER;
+  }
+  begin(now: number) { this.begunAt = now; this.shownAt = 0; }
+  /** Whether, with `samples` taken so far, the first sight of it is too far off to wait for. */
+  hopeless(now: number, samples: number): boolean {
+    const spent = now - this.begunAt;
+    if (this.shownAt || samples >= StillTrace.SHOWN || spent < StillTrace.TRIAL) return false;
+    return (spent * StillTrace.SHOWN) / Math.max(samples, 0.5) > StillTrace.PATIENCE;
+  }
+  giveUp() { this.gaveUp = true; }
+  /** Another piece, another quality or another size: what the last one took says nothing of it. */
+  forget() { this.gaveUp = false; }
+
+  /** How much of the still frame is over a trace shown now: all of it the first time it is asked, and none once the trace is in. */
+  covered(now: number): number {
+    if (!this.shownAt) this.shownAt = now;
+    return Math.max(0, 1 - (now - this.shownAt) / StillTrace.FADE);
   }
 }
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  FULL_BUDGETS, Ladder, RUNGS, economyAt, SLOW_MS_PER_MPX, TIERS, VERDICT_TTL, budgetsFor, median, slownessOf, startingScale, tierFor, verdicts, Rest, TracePace, TRACE_BAND,
+  FULL_BUDGETS, Ladder, RUNGS, economyAt, SLOW_MS_PER_MPX, TIERS, VERDICT_TTL, budgetsFor, median, slownessOf, startingScale, tierFor, verdicts, Rest, StillTrace, TracePace, TRACE_BAND,
 } from '../calibrate';
 
 class MemoryStorage implements Storage {
@@ -467,5 +467,51 @@ describe('the pace of a trace', () => {
     expect(pace.pixels).toBe(was);
     pace.reset();
     expect(pace.pixels).toBeNull();
+  });
+});
+
+describe('the trace of a still view', () => {
+  const { AFTER, SHOWN, FADE, TRIAL, PATIENCE } = StillTrace;
+
+  it('waits for the still frame to have stood a moment, and for there to be one', () => {
+    const t = new StillTrace();
+    expect(t.due(1e6, 0)).toBe(false);
+    expect(t.due(1000 + AFTER - 1, 1000)).toBe(false);
+    expect(t.due(1000 + AFTER, 1000)).toBe(true);
+  });
+
+  it('comes in over the frame it takes the place of, from none of it to all', () => {
+    const t = new StillTrace();
+    t.begin(1000);
+    expect(t.covered(5000)).toBe(1);
+    expect(t.covered(5000 + FADE / 2)).toBeCloseTo(0.5);
+    expect(t.covered(5000 + FADE)).toBe(0);
+    expect(t.covered(5000 + FADE * 10)).toBe(0);
+    // and again for the next
+    t.begin(9000);
+    expect(t.covered(9500)).toBe(1);
+  });
+
+  it('is given up where the picture would be too long coming, and not tried again for the same piece', () => {
+    const t = new StillTrace();
+    t.begin(0);
+    // a slow machine says nothing until it has had a fair trial
+    expect(t.hopeless(TRIAL - 1, 0)).toBe(false);
+    expect(t.hopeless(TRIAL, 0)).toBe(true);
+    t.giveUp();
+    expect(t.due(1e6, 1)).toBe(false);
+    t.forget();
+    expect(t.due(1e6, 1)).toBe(true);
+  });
+
+  it('goes on where the picture will be there within its patience', () => {
+    const t = new StillTrace();
+    t.begin(0);
+    const rate = (seconds: number) => SHOWN / seconds;
+    expect(t.hopeless(TRIAL, (rate(PATIENCE / 1000 / 2) * TRIAL) / 1000)).toBe(false);
+    expect(t.hopeless(TRIAL, (rate((PATIENCE / 1000) * 2) * TRIAL) / 1000)).toBe(true);
+    // one already shown is never taken away for being slow to be better
+    t.covered(TRIAL);
+    expect(t.hopeless(1e6, 3)).toBe(false);
   });
 });

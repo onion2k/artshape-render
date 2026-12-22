@@ -19,7 +19,9 @@ import type { Box3, Vec3 } from '../geom/types';
 import type { EnvPreset } from './env';
 import type { Film } from './post';
 import { Renderer, type InstanceGroup, type Quality, type RendererOptions, type RigLight, type TableName } from './renderer';
-import { Ladder, RUNGS, Rest, TRACE_BAND, TracePace, economyAt, median, slownessOf, startingScale, tierFor, verdicts, type Economy, type Stand, type Verdict } from './calibrate';
+import { HeldFrame } from './held';
+import { pictureSize, pngOf } from './picture';
+import { Ladder, RUNGS, Rest, StillTrace, TRACE_BAND, TracePace, economyAt, median, slownessOf, startingScale, tierFor, verdicts, type Economy, type Stand, type Verdict } from './calibrate';
 
 export { MAX_RIG_LIGHTS, emitterSamples, tableNames } from './renderer';
 export type { InstanceGroup, Quality, RendererOptions, RigLight, TableName } from './renderer';
@@ -55,6 +57,27 @@ export interface ViewerOptions extends RendererOptions {
    * sooner; the GPU is kept busy while it does. Off unless asked for.
    */
   fillTrace?: boolean;
+  /**
+   * In final, give a view that has come to rest to the tracer: the frame it
+   * stands at is left up until the trace is the better picture, a second or so
+   * on a quick machine, and the trace comes in over it. Anything that changes
+   * brings the raster frame back in the same tick, and a machine that would be
+   * a long time about it is left with the frame it had. It is for a view at
+   * rest, so it has `sharpAtRest` with it. Off unless asked for.
+   */
+  traceAtRest?: boolean;
+}
+
+/** A picture to keep; see `Viewer.picture`. */
+export interface PictureOptions {
+  /** Pixels along its longer side; the other follows from the view's shape. 3840 unless said, and no more than the device has textures for. */
+  longEdge?: number;
+  /** Samples it is traced to, 512 unless said: more are cleaner and take longer. */
+  samples?: number;
+  /** Told how far it has come, from 0 to 1. */
+  onProgress?: (done: number) => void;
+  /** Calls it off. */
+  signal?: AbortSignal;
 }
 
 export class Viewer {
@@ -95,6 +118,9 @@ export class Viewer {
   private notedStand = '';
   /** How much to trace a frame, where a page asked for `fillTrace`; null where it did not. */
   private tracePace: TracePace | null;
+  /** When a view at rest goes to the tracer, where a page asked for `traceAtRest`, and the still frame it comes in over; null where it did not. */
+  private still: StillTrace | null;
+  private held: HeldFrame | null = null;
   /** The tessellation the ladder asks of the page, as a multiplier on its own: 1, or less. */
   onDetail: ((factor: number) => void) | null = null;
   private lastFrameAt = 0;
@@ -132,8 +158,8 @@ export class Viewer {
   static readonly CALIBRATION_MS = 1500;
   /** What was measured of this GPU, here or on an earlier visit; null until either. */
   verdict: Verdict | null = null;
-  /** While frames are being timed, the loop stands aside. */
-  private calibrating = false;
+  /** While frames are being timed, or a picture traced, the loop stands aside. */
+  private aside = false;
 
   static async create(host: HTMLElement, onLost?: (info: GPUDeviceLostInfo) => void, opts: ViewerOptions = {}): Promise<Viewer> {
     const canvas = document.createElement('canvas');
@@ -155,9 +181,11 @@ export class Viewer {
     this.ctx = ctx;
     this.host = host;
     host.appendChild(ctx.canvas);
-    this.rest = opts.sharpAtRest ? new Rest() : null;
+    this.rest = opts.sharpAtRest || opts.traceAtRest ? new Rest() : null;
+    this.still = opts.traceAtRest ? new StillTrace() : null;
     this.tracePace = opts.fillTrace ? new TracePace() : null;
     this.renderer = new Renderer(ctx, opts);
+    if (this.still) this.held = new HeldFrame(ctx);
     this.camera = this.renderer.camera;
     // the orbit's range starts as a jeweller's, six millimetres to just over a
     // metre, and opens out to whatever is framed
@@ -167,7 +195,7 @@ export class Viewer {
     });
     // the host, not the window: a pane that is laid out after load, or shown
     // after being hidden, changes size without a window resize event
-    this.observer = new ResizeObserver(() => this.resize());
+    this.observer = new ResizeObserver(() => { this.still?.forget(); this.resize(); });
     this.observer.observe(host);
     // a machine measured slow on an earlier visit opens at the size it settled
     // on then, not at full size and a stall
@@ -222,14 +250,14 @@ export class Viewer {
     // a frame has a cost of its own before its first pixel, so a canvas that
     // has no size yet — a pane not laid out, a tab not shown — would measure
     // the overhead and call it the cost per pixel; say nothing until there is one
-    if (this.calibrating || !this.renderer.hasScene) return this.verdict;
+    if (this.aside || !this.renderer.hasScene) return this.verdict;
     // nothing can be timed until the shaders have compiled and the first
     // frame has landed: measured before it, the frames would queue behind
     // the bakes' chunks and hold the loop's own first frame back
     await this.renderer.ready;
     await this.firstFrame;
-    if (this.calibrating) return this.verdict;
-    this.calibrating = true;
+    if (this.aside) return this.verdict;
+    this.aside = true;
     // timed as a frame that moves is drawn, which is what the ladder is for
     this.stirred(performance.now());
     // measured at full scale, whatever the scale was opened at, so one visit's
@@ -241,7 +269,7 @@ export class Viewer {
     if (this.renderer.renderPixels < Viewer.MIN_CALIBRATION_PIXELS) {
       this.ladder.scale = opened;
       this.resize();
-      this.calibrating = false;
+      this.aside = false;
       return this.verdict;
     }
     const { device } = this.ctx;
@@ -271,7 +299,7 @@ export class Viewer {
     } finally {
       src.destroy();
       dst.destroy();
-      this.calibrating = false;
+      this.aside = false;
     }
     if (!timings.length) {
       this.ladder.scale = opened;
@@ -317,7 +345,7 @@ export class Viewer {
   setEnvSpin(radians: number) { this.renderer.setEnvSpin(radians); }
   setDebug(mode: number) { this.renderer.setDebug(mode); }
   setContact(v: number) { this.renderer.setContact(v); }
-  setInstanced(groups: InstanceGroup[]) { this.rest?.forget(); this.renderer.setInstanced(groups); }
+  setInstanced(groups: InstanceGroup[]) { this.rest?.forget(); this.still?.forget(); this.renderer.setInstanced(groups); }
   move(group: number, matrices: Float32Array, count?: number) { this.renderer.move(group, matrices, count); }
   moveAll(updates: Array<{ group: number; matrices: Float32Array; count?: number }>) { this.renderer.moveAll(updates); }
   setMesh(data: PartMesh) { this.renderer.setMesh(data); }
@@ -333,6 +361,77 @@ export class Viewer {
     this.renderer.setDepthOfField(strength);
     this.pushFocus();
   }
+  /** What calls off the picture being made; null while none is. */
+  private picturing: AbortController | null = null;
+  /**
+   * The view as a PNG to keep: the piece alone, traced at a size of its own,
+   * without the marks the page lays over it. The page's own canvas keeps what
+   * is on it, and nothing else is drawn until the picture is made, since the
+   * one GPU does both. It waits first for whatever is being made ready, and a
+   * change made meanwhile is in the picture, which begins again for it.
+   *
+   * Rejects with the signal's reason if it is called off, and with an error
+   * where there is nothing to draw, no tracer to be had, or a picture being
+   * made already.
+   */
+  async picture({ longEdge = 3840, samples = 512, onProgress, signal }: PictureOptions = {}): Promise<Blob> {
+    signal?.throwIfAborted();
+    if (this.picturing) throw new Error('a picture is already being made');
+    const off = this.picturing = new AbortController();
+    const calledOff = () => off.abort(signal!.reason);
+    signal?.addEventListener('abort', calledOff);
+    const { device } = this.ctx, r = this.renderer;
+    let target: GPUTexture | null = null, begun = false;
+    try {
+      r.retryTracer();
+      // the loop goes on until then, and is what brings the bakes in
+      while (this.aside || this.fenceBusy || this.controls.moving || r.settling || !r.hasScene || !r.traceReady()) {
+        if (!r.hasScene) throw new Error('there is nothing to make a picture of');
+        if (r.tracerMissing) throw new Error('the path tracer could not be loaded');
+        await new Promise((ok) => setTimeout(ok, 10));
+        off.signal.throwIfAborted();
+      }
+      this.aside = begun = true;
+      this.pushFocus();
+      const [width, height] = pictureSize(this.host.clientWidth, this.host.clientHeight, longEdge, device.limits.maxTextureDimension2D);
+      target = device.createTexture({ label: 'picture', size: [width, height], format: this.ctx.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      const view = target.createView();
+      if (!r.tracePicture(width, height, samples)) throw new Error('the picture could not be begun');
+      const pace = new TracePace(), band = Math.min(TRACE_BAND, width * height);
+      let far = 0;
+      for (;;) {
+        r.tracePixels = pace.pixels;
+        const done = r.render(() => view);
+        const traced = r.tracedPixels;
+        const ms = await this.fence();
+        off.signal.throwIfAborted();
+        if (!r.hasScene) throw new Error('there is nothing to make a picture of');
+        if (done) break;
+        if (traced) pace.timed(ms, traced, this.tickMs, band);
+        else await new Promise((ok) => setTimeout(ok, 10));
+        far = Math.max(far, Math.min(r.traceSamples / samples, 1));
+        onProgress?.(far);
+      }
+      const png = await pngOf(this.ctx, target);
+      off.signal.throwIfAborted();
+      onProgress?.(1);
+      return png;
+    } finally {
+      signal?.removeEventListener('abort', calledOff);
+      target?.destroy();
+      this.picturing = null;
+      if (begun) {
+        r.endPicture();
+        r.tracePixels = null;
+        this.tracePace?.reset();
+        this.aside = false;
+        this.lastFrameAt = 0;
+        // what the page asked of the canvas meanwhile
+        if (this.resizeDue) this.resize();
+      }
+    }
+  }
+
   /** Tell the renderer where the focus and the subject are, from the orbit's distance. */
   private pushFocus() {
     const d = this.controls.distance;
@@ -348,6 +447,7 @@ export class Viewer {
     this.quality = q;
     this.stirred(performance.now());
     this.rest?.forget();
+    this.still?.forget();
     this.renderer.setQuality(q);
     this.resize();
   }
@@ -355,6 +455,7 @@ export class Viewer {
   /** Fraction of device resolution to render at, below the pixel budget. */
   setRenderScale(v: number) {
     this.renderScale = Math.min(Math.max(v, 0.25), 1);
+    this.still?.forget();
     this.resize();
   }
 
@@ -411,9 +512,11 @@ export class Viewer {
   }
 
   dispose() {
+    this.picturing?.abort(new DOMException('the viewer is gone', 'AbortError'));
     cancelAnimationFrame(this.raf);
     this.fenceSrc?.destroy();
     this.fenceDst?.destroy();
+    this.held?.dispose();
     this.observer.disconnect();
     this.controls.remove();
     this.renderer.dispose();
@@ -432,6 +535,8 @@ export class Viewer {
   }
 
   private resize = () => {
+    // a picture has the renderer, at a size of its own
+    if (this.picturing && this.aside) { this.resizeDue = true; return; }
     this.resizeDue = false;
     // Render at device resolution up to a budget, then scale down. A retina
     // canvas the size of a laptop screen sits just inside it; a tall pane or a
@@ -479,7 +584,9 @@ export class Viewer {
 
   /** Something moved, changed or is being baked: back to the ladder, if the view was at rest. */
   private stirred(now: number) {
-    if (this.rest?.stir(now)) this.restand();
+    if (!this.rest?.stir(now)) return;
+    this.renderer.traceStill(false);
+    this.restand();
   }
 
   /** The view has come to rest or left it: draw at what that asks, where it is not what is on the screen. */
@@ -512,7 +619,7 @@ export class Viewer {
     if (this.fenceBusy || document.hidden) return;
     const stand = this.stand!, mpx = this.renderer.renderPixels / 1e6;
     this.fence().then((ms) => {
-      if (document.hidden || this.calibrating || this.stand !== stand) return;
+      if (document.hidden || this.aside || this.stand !== stand) return;
       this.restMs = ms;
       this.stillFrames.push(ms);
       if (this.stillFrames.length > 60) this.stillFrames.shift();
@@ -529,6 +636,43 @@ export class Viewer {
     }, () => {});
   }
 
+  /**
+   * A still view in final goes to the tracer once its frame has stood a
+   * moment, and is taken back where the trace is too slow in coming. Whatever
+   * the tracer lacks is asked for as soon as the view is still, so that the
+   * first trace of a visit does not wait for its download as well.
+   */
+  private traceRest(now: number) {
+    const still = this.still!, r = this.renderer;
+    if (r.tracing) {
+      if (!still.hopeless(now, r.traceSamples)) return;
+      still.giveUp();
+      this.note(`not traced at rest: ${r.traceSamples} samples in ${((now - this.restFrameAt) / 1000).toFixed(1)} s`);
+      r.traceStill(false);
+      return;
+    }
+    if (this.quality !== 'final' || !this.rest!.resting || still.gaveUp || r.pending || !this.held!.compiled || !r.traceable) return;
+    if (!r.traceReady() || this.fenceBusy || !still.due(now, this.restFrameAt)) return;
+    r.traceFrom = StillTrace.SHOWN;
+    if (r.traceStill(true)) still.begin(now);
+  }
+
+  /** Draw what is due, if anything is, and say whether anything was. */
+  private draw(now: number): boolean {
+    const canvas = () => this.ctx.context.getCurrentTexture().createView();
+    // held only where a trace could follow: at rest in final, on a page that asked
+    if (!this.still || !this.held!.compiled || this.quality !== 'final' || !this.rest!.resting) return this.renderer.render(canvas);
+    const { width, height } = this.ctx.canvas;
+    let traced: GPUTextureView | null = null;
+    // asked once the renderer knows which it is drawing: a change it finds due has ended the trace by then
+    const drew = this.renderer.render(() => (this.renderer.tracing ? (traced = canvas()) : this.held!.target(width, height)));
+    if (!drew) return false;
+    if (!traced) this.held!.lay(canvas(), 1, true);
+    // the last sample has nothing after it to finish the fade
+    else this.held!.lay(traced, this.renderer.traceSamples < this.renderer.traceLimit ? this.still.covered(now) : 0);
+    return true;
+  }
+
   /** When the traced frame being timed was sent; 0 while none is. */
   private traceSentAt = 0;
   /** A traced frame, timed so the next takes as much as the GPU keeps up with. */
@@ -539,7 +683,7 @@ export class Viewer {
     this.traceSentAt = performance.now();
     this.fence().then((ms) => {
       this.traceSentAt = 0;
-      if (document.hidden || this.calibrating) return;
+      if (document.hidden || this.aside) return;
       this.tracePace!.timed(ms, traced, this.tickMs, band);
       this.renderer.tracePixels = this.tracePace!.pixels;
     }, () => { this.traceSentAt = 0; });
@@ -547,7 +691,7 @@ export class Viewer {
 
   private loop = () => {
     this.raf = requestAnimationFrame(this.loop);
-    if (this.calibrating) return;
+    if (this.aside) return;
     const tickNow = performance.now();
     const sinceTick = tickNow - this.lastTickAt;
     this.lastTickAt = tickNow;
@@ -556,12 +700,20 @@ export class Viewer {
     this.renderer.setMoving(moving);
     if (this.rest) {
       if (moving || this.renderer.settling) this.stirred(tickNow);
-      else if (this.rest.due(tickNow)) { this.rest.settle(); this.restand(); }
+      else if (this.rest.due(tickNow)) {
+        this.rest.settle();
+        this.restand();
+        // what it stands at may be what is on the screen already, and then no
+        // frame is due: but one has to be timed to know what there is room for,
+        // and one drawn at rest is what a trace comes in over
+        if (this.still || !this.rest.known) this.renderer.requestRender();
+      }
       if (this.resizeDue) this.resize();
+      if (this.still) this.traceRest(tickNow);
     }
     // a trace that is not under way begins again at one band, and so does one
     // while a bake has the GPU: what room that leaves is not what there is
-    if (this.tracePace && (moving || this.renderer.settling || this.quality !== 'traced')) { this.tracePace.reset(); this.renderer.tracePixels = null; }
+    if (this.tracePace && (moving || this.renderer.settling || (this.quality !== 'traced' && !this.renderer.tracing))) { this.tracePace.reset(); this.renderer.tracePixels = null; }
     // nothing to draw when nothing has changed: the GPU idles and the page stays responsive
     if (!this.renderer.pending) {
       // A tick we spend nothing on is the display's own cadence, and it costs
@@ -578,9 +730,13 @@ export class Viewer {
     // is due anyway: the orbit goes on easing by hairs after it reports
     // settled, and those must not keep the renderer awake
     this.pushFocus();
-    const drew = this.renderer.render(() => this.ctx.context.getCurrentTexture().createView());
+    const drew = this.draw(tickNow);
+    // a still view with the tracer: timed whether or not there is anything of it to show yet
+    const tracing = this.renderer.tracing && this.renderer.tracedPixels > 0;
+    if (tracing) this.traceFrame();
     if (!drew) return;
     this.frameCount++;
+    if (tracing) { this.lastFrameAt = 0; this.onFrame?.(); return; }
     if (this.frameCount === 1) this.fenceFirst();
     // A traced still is a sample a frame, for as long as it takes to
     // converge: not a run to be paced, and not a still frame to be fenced.
@@ -686,12 +842,12 @@ export class Viewer {
    */
   private fenceStill() {
     // a hidden page's timers are throttled, and would time the throttle, not the frame
-    if (this.fenceBusy || this.calibrating || document.hidden) return;
+    if (this.fenceBusy || this.aside || document.hidden) return;
     this.fence().then((ms) => {
       const now = performance.now();
       // a fence from before a calibration resolves in the middle of it: it
       // must not move the scale under the frames being measured
-      if (document.hidden || this.calibrating) return;
+      if (document.hidden || this.aside) return;
       this.stillFrames.push(ms);
       if (this.stillFrames.length > 60) this.stillFrames.shift();
       if (now - this.lastScaleStep < 300) return;

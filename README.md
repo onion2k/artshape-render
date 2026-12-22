@@ -881,10 +881,35 @@ a stone and nothing on a scene without one, and is six unless asked.
 A test hashes the shaders a default build compiles, so a permutation
 that leaks a line into them is caught.
 
+What a page that shows one still thing may ask for, each off unless it is.
+Three go to the `Renderer` or the `Viewer`:
+
+- `bakedTable`: the light on the table worked out once into a map, rather
+  than at every pixel of it and again wherever polished metal reflects it.
+  7 to 24% off a draft frame, by the piece; up to a tenth on or off one in
+  which a light is being dragged, since the map is made again each time.
+- `cleanTrace`: a traced picture without its speckles, which more samples
+  hardly remove. Light a rough surface throws on by way of a bright one is
+  spread a little and capped, so the gleam metal lays on a table is softer
+  than it should be. It cures as well a glaze over polished metal, which the
+  tracer otherwise draws nearly black.
+- `brushedTrace`: brushed metal under the tracer draws a reflection out
+  across its grain, as the raster path always has.
+
+The last two together cost 8 to 14% more a sample.
+
+And two are the `Viewer`'s. `traceAtRest` gives a view in `final` that
+nothing has stirred for 300 ms to the tracer, and brings the trace in over
+the still frame once it has 64 samples; a machine that would take a quarter
+of a minute to get there is not asked to. `viewer.picture({ longEdge,
+samples, onProgress, signal })` traces the view at a size of its own and
+resolves to a PNG: the piece without marks, selection or helpers, with the
+page's canvas left as it was.
+
 ## Checking it
 
-    npm test          1,454 tests, node
-    npm run test:gpu  573 tests, headless Chrome with a real device
+    npm test          1,464 tests, node
+    npm run test:gpu  603 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 

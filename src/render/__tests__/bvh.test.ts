@@ -3,6 +3,7 @@ import { sweep } from '../../mesh/sweep';
 import { circle } from '../../geom/profile';
 import { line, samplePath } from '../../geom/curve';
 import { revolve } from '../../mesh/revolve';
+import type { Mesh as PartMesh } from '../../mesh/types';
 import { buildScene, type TracedScene } from '../bvh';
 
 const identity = () => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -89,5 +90,57 @@ describe('buildScene', () => {
     const scene = buildScene([]);
     expect(scene.triangleCount).toBe(0);
     expect(scene.nodes.length).toBe(8);
+  });
+});
+
+describe('the grain of a mesh', () => {
+  const unpack = (x: number, y: number): [number, number, number] => {
+    const z = 1 - Math.abs(x) - Math.abs(y);
+    const [a, b] = z < 0 ? [(1 - Math.abs(y)) * (x < 0 ? -1 : 1), (1 - Math.abs(x)) * (y < 0 ? -1 : 1)] : [x, y];
+    const l = Math.hypot(a, b, z);
+    return [a / l, b / l, z / l];
+  };
+/** Two squares of uv whose sides across them lean over more and more, as a blade's do: up the first is 0° over, the next 9.5°, the last 33.7°. */
+  const strip = {
+    positions: new Float32Array([0, -4, 0, 0, 4, 0, 3, -3, 0, 4, 3, 0, 6, -1.5, 0, 8, 1.5, 0]),
+    normals: new Float32Array(Array.from({ length: 6 }, () => [0, 0, 1]).flat()),
+    uvs: new Float32Array([0, 0, 0, 1, 0.5, 0, 0.5, 1, 1, 0, 1, 1]),
+    indices: new Uint32Array([0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]),
+  } as unknown as PartMesh;
+  const lean = (attributes: Float32Array, v: number) => {
+    const [x, y, z] = unpack(attributes[v * 12 + 10], attributes[v * 12 + 11]);
+    expect(z).toBeCloseTo(0, 5);
+    return (Math.atan(x / y) * 180) / Math.PI;
+  };
+
+  it('is one direction to a corner, between those of the triangles that meet there', () => {
+    const { attributes } = buildScene([{ mesh: strip, matrices: identity(), grain: true }]);
+    // a corner of one triangle has that one's
+    expect(lean(attributes, 0)).toBeCloseTo(0, 3);
+    expect(lean(attributes, 5)).toBeCloseTo(33.69, 1);
+    // and one where two that disagree meet has neither's, which would be a sawtooth, but something of both
+    for (const v of [1, 2]) { expect(lean(attributes, v)).toBeGreaterThan(1); expect(lean(attributes, v)).toBeLessThan(8.5); }
+    for (const v of [3, 4]) { expect(lean(attributes, v)).toBeGreaterThan(10); expect(lean(attributes, v)).toBeLessThan(32); }
+  });
+
+  it('lies in the surface, all over a part that turns', () => {
+    const tube = sweep(samplePath(line([0, 0, 0], [10, 0, 0]), 10), { profile: circle(1, 8) });
+    const { attributes } = buildScene([{ mesh: tube, matrices: identity(), grain: true }]);
+    for (let v = 0; v < tube.positions.length / 3; v++) {
+      const g = unpack(attributes[v * 12 + 10], attributes[v * 12 + 11]);
+      const n = [0, 1, 2].map((k) => attributes[v * 12 + k]);
+      expect(Math.abs(g[0] * n[0] + g[1] * n[1] + g[2] * n[2])).toBeLessThan(1e-4);
+    }
+  });
+
+  it('is some direction in the surface where the uv says nothing', () => {
+    const flat = { ...strip, uvs: new Float32Array(12) } as PartMesh;
+    const { attributes } = buildScene([{ mesh: flat, matrices: identity(), grain: true }]);
+    for (let v = 0; v < 6; v++) expect(unpack(attributes[v * 12 + 10], attributes[v * 12 + 11])[2]).toBeCloseTo(0, 5);
+  });
+
+  it('is left out unless asked for', () => {
+    const { attributes } = buildScene([{ mesh: strip, matrices: identity() }]);
+    for (let v = 0; v < 6; v++) expect([attributes[v * 12 + 10], attributes[v * 12 + 11]]).toEqual([0, 0]);
   });
 });
