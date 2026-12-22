@@ -14,7 +14,8 @@
  *   more than an arena wants.
  * - **No culling, no LOD.** Eight thousand movers at nearly five million
  *   triangles cost under three milliseconds. Neither was earning its
- *   complexity.
+ *   complexity. A static group too big to be seen at once is the one
+ *   exception, and only when a game hands it over in spans.
  * - **Effects in their own stage.** Additive layers through a shader that
  *   only fades and tints cost a third of what they cost through a material.
  * - **The static half can be kept**, when the arena is heavy and the lights
@@ -51,6 +52,8 @@ import { GROUND_FORMAT, MipBlitter } from './mips';
 import { CARD_CUT, CARD_STRIDE, cardLevels, checkCards } from './cards';
 import { PAINT_STRIDE } from '../mesh/paint';
 import { PAINT_SETS, PAINT_SET_FLOATS, packPaint, type PaintSet } from './paint';
+import { checkSpans, runsInView, viewPlanes, type GroupSpans, type Span } from './frustum';
+export type { GroupSpans, Span };
 import { SWAY_GROUP_FLOATS, SWAY_WIND_FLOATS, checkSway, packSwayGroup, packSwayWind, type GroupSway } from './sway';
 export type { GroupSway };
 
@@ -194,6 +197,24 @@ export interface GameGroup {
    * drawn in colour, and the clear water still sees it through its depth, since that is the scene pass's own.
    */
   occlusion?: boolean;
+  /**
+   * The group in parts, each with the box it stands in, so that a pass draws only the parts it can see: the sun's map,
+   * each spot's, the occlusion's prepass and the scene pass each test the boxes against their own matrix, and draw
+   * neighbours in view as one. The group keeps one set of buffers, so it costs `setStatic` next to nothing; what is in
+   * the picture is what it was. It is for a static group too big to be seen all at once, such as a cave's rock.
+   *
+   * `of` says what `first` and `count` are counted in. `'triangles'` is for one placement: a span is a run of the mesh's
+   * indices, so a game lists its triangles a part at a time. `'placements'` is for many: a span is a run of the matrices
+   * (and of the materials and patterns beside them), so a game sorts them by part. Boxes are in world units, round
+   * everything the span draws where it is placed. The list covers the group exactly once, in order, with no gap and no
+   * overlap: for placements that is the live ones, `count` of them (all the pool when `count` is left out), and those
+   * past `count` are in no span and are not drawn, as without spans. A static group's count does not move.
+   *
+   * The kept static frame and the clear water's mirror draw the group whole. Refused on a dynamic group, with `sway` or
+   * clear water, for `'triangles'` with more than one placement, and for a list that does not cover the group (see
+   * `checkSpans` in `frustum.ts`). Left out, the group is drawn as it always was.
+   */
+  spans?: GroupSpans;
 }
 
 /** Where the frame uniform's clock is: the toon light's first spare, after `toonUniform`'s 32 and the finish's 21. */
@@ -831,6 +852,8 @@ interface Uploaded {
   indexCount: number;
   capacity: number;
   count: number;
+  /** A spanned group's parts, a copy of the game's own, and where the runs a pass can see are written; none for a group drawn whole. */
+  spans: { of: GroupSpans['of']; list: Span[]; runs: Int32Array } | null;
 }
 
 export class GameRenderer {
@@ -2539,6 +2562,12 @@ export class GameRenderer {
         indexCount: g.mesh.indices.length,
         capacity,
         count: Math.min(g.count ?? capacity, capacity),
+        // copied, as the matrices are, so that the game's list is its own again
+        spans: g.spans ? {
+          of: g.spans.of,
+          list: g.spans.list.map(({ first, count, box }): Span => ({ first, count, box: { min: [...box.min], max: [...box.max] } })),
+          runs: new Int32Array(g.spans.list.length * 2),
+        } : null,
       };
     });
   }
@@ -2564,8 +2593,21 @@ export class GameRenderer {
     }
   }
 
+  /** Refuses every group's bad spans before anything is let go or made, so a refused call leaves the scene it had. */
+  private static checkGroupSpans(groups: GameGroup[], dynamic: boolean) {
+    for (const g of groups) {
+      if (!g.spans) continue;
+      const capacity = g.matrices.length / 16;
+      checkSpans(g.spans, {
+        triangles: g.mesh.indices.length / 3, placements: Math.min(g.count ?? capacity, capacity),
+        dynamic, sway: !!g.sway, clear: usesClear(g.patterns, PATTERN_STRIDE),
+      });
+    }
+  }
+
   /** The arena: what does not move. Setting it makes any kept frame stale. */
   setStatic(groups: GameGroup[]) {
+    GameRenderer.checkGroupSpans(groups, false);
     GameRenderer.release(this.staticGroups);
     this.staticGroups = this.upload(groups);
     this.keptStale = true;
@@ -2574,6 +2616,7 @@ export class GameRenderer {
 
   /** The movers. Their pool is fixed here; `move` writes into it afterwards. */
   setDynamic(groups: GameGroup[]) {
+    GameRenderer.checkGroupSpans(groups, true);
     GameRenderer.release(this.dynamicGroups);
     this.dynamicGroups = this.upload(groups);
   }
@@ -2664,6 +2707,9 @@ export class GameRenderer {
    */
   private sunFit: (SunFit & { fade?: number }) | null = null;
 
+  /** The planes of the pass being encoded, for the groups in spans: one array for every pass, since each is done with it before the next. */
+  private readonly passPlanes = new Float32Array(48);
+
   /** The matrices the maps are rendered with, and the lookups read with. */
   private writeShadows() {
     const f = this.shadowData;
@@ -2709,6 +2755,8 @@ export class GameRenderer {
     const sway = this.swayLive ? this.swayDepthPipeline : null;
     // the pipeline and its bind group set only where they change; a card group is drawn square until its cut build is in
     let on: GPURenderPipeline | null = null;
+    // what this map's own matrix can see, for the groups that are drawn in spans
+    const planes = viewPlanes(this.shadowData, this.passPlanes, pass === 0 ? 0 : 20 + (pass - 1) * 16);
     for (const groups of [this.staticGroups, this.dynamicGroups]) {
       for (const g of groups) {
         // clear water casts no shadow: the bed under it is lit through it
@@ -2730,7 +2778,7 @@ export class GameRenderer {
           rp.setVertexBuffer(3, g.card!);
         }
         rp.setIndexBuffer(g.index, 'uint32');
-        rp.drawIndexed(g.indexCount, g.count);
+        this.drawSeen(rp, g, planes);
       }
     }
     if (pass === 0 && this.grassGrown && this.grass?.casts) this.grass.drawShadow(rp);
@@ -2958,7 +3006,7 @@ export class GameRenderer {
    * drawn through the flowing build once it is in, and until then through the
    * patterned one, which draws its kinds from five up as the speckle of four.
    */
-  private draw(pass: GPURenderPassEncoder, groups: Uploaded[], samples = 1, only?: 'still' | 'flowing') {
+  private draw(pass: GPURenderPassEncoder, groups: Uploaded[], planes: Float32Array | null, samples = 1, only?: 'still' | 'flowing') {
     const plain = this.scenePipeline(false, samples);
     const patterned = this.scenePipeline(true, samples);
     if (!plain || !patterned || !this.sceneBind) return;
@@ -2990,12 +3038,30 @@ export class GameRenderer {
       }
       // each swaying group has numbers of its own
       if (swayWant) pass.setBindGroup(1, g.swayBind!);
-      this.drawGroup(pass, g, paintedWant ? 'painted' : want === textured ? 'textured' : want === carded ? 'carded' : null);
+      this.drawGroup(pass, g, paintedWant ? 'painted' : want === textured ? 'textured' : want === carded ? 'carded' : null, planes);
+    }
+  }
+
+  /**
+   * A group's draw in a pass whose matrix has these planes: whole, or, for a group in spans, each run of spans the pass
+   * can see. With no planes it is whole, which is what a kept frame and the water's mirror ask.
+   */
+  private drawSeen(pass: GPURenderPassEncoder, g: Uploaded, planes: Float32Array | null) {
+    const spans = g.spans;
+    if (!spans || !planes) {
+      pass.drawIndexed(g.indexCount, g.count);
+      return;
+    }
+    const { runs } = spans;
+    const n = runsInView(spans.list, planes, runs);
+    for (let i = 0; i < n * 2; i += 2) {
+      if (spans.of === 'triangles') pass.drawIndexed(runs[i + 1] * 3, g.count, runs[i] * 3);
+      else pass.drawIndexed(g.indexCount, runs[i + 1], 0, 0, runs[i]);
     }
   }
 
   /** One group's buffers and its draw, for the build `extra` names (the buffers it reads past the pattern's), shared by the scene pass and the mirror's. */
-  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'textured' | 'carded' | null) {
+  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'textured' | 'carded' | null, planes: Float32Array | null) {
     pass.setVertexBuffer(0, g.position);
     pass.setVertexBuffer(1, g.normal);
     pass.setVertexBuffer(2, g.instance);
@@ -3008,7 +3074,7 @@ export class GameRenderer {
       pass.setVertexBuffer(6, g.card!);
     }
     pass.setIndexBuffer(g.index, 'uint32');
-    pass.drawIndexed(g.indexCount, g.count);
+    this.drawSeen(pass, g, planes);
   }
 
   /**
@@ -3121,7 +3187,8 @@ export class GameRenderer {
         if (mask & MIRROR_PAINTED) pass.setBindGroup(1, this.paintBind!);
         on = want;
       }
-      this.drawGroup(pass, g, mask & MIRROR_PAINTED ? 'painted' : mask & MIRROR_TEXTURED ? 'textured' : mask & MIRROR_CARDED ? 'carded' : null);
+      // whole, spans or none: the turned-over view sees what the camera's does not
+      this.drawGroup(pass, g, mask & MIRROR_PAINTED ? 'painted' : mask & MIRROR_TEXTURED ? 'textured' : mask & MIRROR_CARDED ? 'carded' : null, null);
     }
   }
 
@@ -3137,7 +3204,8 @@ export class GameRenderer {
     });
     if (this.skyOn) this.drawSky(pass, samples);
     // a group that flows is not kept: it is drawn again in each frame's scene pass, over what is
-    this.draw(pass, this.staticGroups, samples, 'still');
+    // whole, spans or none: it is baked once and may be looked at for a long while
+    this.draw(pass, this.staticGroups, null, samples, 'still');
     pass.end();
     if (samples > 1) this.keptStaleMsaa = false;
     else this.keptStale = false;
@@ -3197,6 +3265,7 @@ export class GameRenderer {
       });
       let on: GPURenderPipeline | null = null;
       const sway = this.swayLive ? this.swayOcclusionPipeline : null;
+      const planes = viewPlanes(this.camera.viewProjection, this.passPlanes);
       for (const g of [...this.staticGroups, ...this.dynamicGroups]) {
         // clear water darkens no corner of what is under it
         // nor does a group the game has opted out, whose contact shade is too small to be seen
@@ -3217,7 +3286,7 @@ export class GameRenderer {
           prepass.setVertexBuffer(3, g.card!);
         }
         prepass.setIndexBuffer(g.index, 'uint32');
-        prepass.drawIndexed(g.indexCount, g.count);
+        this.drawSeen(prepass, g, planes);
       }
       prepass.end();
       this.occlusion.radius = this.look.occlusionRadius;
@@ -3284,8 +3353,9 @@ export class GameRenderer {
     // the sky first, under everything, unless the kept frame already has it
     if (this.skyOn && mode === 'redraw') this.drawSky(pass, samples);
     // a kept frame holds the static half but for what flows, which is drawn over it as the movers are
-    this.draw(pass, this.staticGroups, samples, mode === 'redraw' ? undefined : 'flowing');
-    this.draw(pass, this.dynamicGroups, samples);
+    const planes = viewPlanes(this.camera.viewProjection, this.passPlanes);
+    this.draw(pass, this.staticGroups, planes, samples, mode === 'redraw' ? undefined : 'flowing');
+    this.draw(pass, this.dynamicGroups, planes, samples);
     // the grass moves every frame, so it is drawn with the movers and never kept with the static half
     if (this.grassGrown) this.grass!.draw(pass, this.sceneBind, { ...this.economy, toon: this.look.shading === 'toon' }, samples);
     if (particles && !afterFog && !clear) this.particles.draw(pass, samples);

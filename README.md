@@ -44,6 +44,9 @@ would cost them something for nothing.
   placements lean along the wind the grass bends in, foot still and crown
   most, each at the phase of the gust where it stands, shadow and contact
   shade bending with it; a game that asks for none of it draws what it did.
+- **A big static group drawn only where it is seen, from 0.51.0** — a group's
+  `spans` cuts it into parts with a box each, and each pass draws the parts its
+  own view takes in; the picture is the one it was.
 - **Every mesh carries surface coordinates in millimetres** beside its
   0..1 uv, so a groove is the same width on a plate, a wire and a bead,
   and engraving and lettering are cut in real sizes.
@@ -136,7 +139,8 @@ What the measurements settled, so nobody has to re-argue it:
   point lights before it wants tiles or clusters — 0.018 ms a light at
   1080p — which is more than an arena needs.
 - **No culling, no LOD.** Eight thousand movers at nearly five million
-  triangles cost under three milliseconds.
+  triangles cost under three milliseconds. The one exception is asked for:
+  a static group in spans.
 - **Effects get their own stage.** Additive layers through a shader that
   only fades and tints cost a third of what they cost through a material.
 - **`move` writes matrices and touches nothing else.** The still-life
@@ -535,6 +539,26 @@ What the measurements settled, so nobody has to re-argue it:
   hundred swaying boxes three high (`standard sway` against `standard trees` in
   `perf:gpu`, 0.63 ms against 0.62), and nothing to be seen with the wind off.
   See `docs/specs/group-sway.md`.
+- **A static group can be drawn in spans, from 0.51.0.** `GameGroup.spans` is
+  `{ of: 'triangles' | 'placements', list }`, each span `{ first, count, box }`:
+  a run of the mesh's triangles (a group of one placement) or of the
+  placements, and the box in world units it stands in. The group keeps one set
+  of buffers, so handing it over costs what it did, and the sun's map, each
+  spot's, the occlusion's prepass and the scene pass each draw only the spans
+  whose box their own matrix can see, neighbours in view as one draw. So a
+  thing out of the camera's sight still casts into it. The kept static frame
+  and clear water's mirror draw the group whole. The list covers the group
+  exactly once, in order: for placements the live ones, `count` of them, and
+  those past `count` are not drawn, as ever. Refused by name, before the scene
+  there was is let go: spans on a dynamic group, with `sway` or clear water,
+  of triangles on more than one placement, and a list with a gap or an overlap,
+  one that does not add up to the group, or a box that is no box. The box test
+  (`frustum.ts`) has a slack in proportion to what the GPU adds up, so it
+  errs toward drawing, in millimetres as in tenths of a metre. It is for a
+  cave's rock, not for a few hundred things: eighty boxes a pass is too little
+  to measure (`standard spans` in `perf:gpu`), and where all is in view there
+  is nothing to win. The bytes are the same whole and in spans
+  (`spans.gpu.test.ts`), and a group with no spans is drawn as before.
 - **Toon is a look, and a tone.** `look.shading = 'toon'` draws every
   group through a permutation that lights a surface at its own colour, in
   one smooth ramp from a shade to the full sun, and tints the sky's light by
@@ -840,8 +864,8 @@ that leaks a line into them is caught.
 
 ## Checking it
 
-    npm test          1,410 tests, node
-    npm run test:gpu  164 tests, headless Chrome with a real device
+    npm test          1,434 tests, node
+    npm run test:gpu  543 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 
