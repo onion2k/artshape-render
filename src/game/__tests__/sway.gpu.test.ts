@@ -143,6 +143,8 @@ describe('a group that sways', () => {
 
   function value(p: Pixels, point: [number, number, number], size = 1): number {
     const [x, y] = pixelOf(point);
+    // a place off the picture reads as a neighbouring row or as nothing, and either is a number that means nothing
+    expect(Math.min(x, y, W - 1 - x, H - 1 - y), `the place read, ${x} across and ${y} down, is in the picture`).toBeGreaterThanOrEqual(size);
     const [a, b, c] = meanIn(p, x - size, y - size, x + size + 1, y + size + 1);
     return (a + b + c) / 3;
   }
@@ -164,13 +166,14 @@ describe('a group that sways', () => {
   /** The rows of the foot: well below where the bend starts, and further from it than the antialiasing's longest search reaches. */
   const foot = () => rows(0, 3);
 
-  /** The mean column of the pixels of a row band that are not background, a post's middle. */
+  /** The mean column of the pixels of a row band that are not background, a post's middle. The background is the picture's own top left corner. */
   function middleOf(p: Pixels, y0: number, y1: number): number {
+    const [r0, g0, b0] = p.rgb;
     let sum = 0, n = 0;
     for (let y = y0; y < y1; y++)
       for (let x = 0; x < W; x++) {
         const i = (y * W + x) * 3;
-        if (p.rgb[i] + p.rgb[i + 1] + p.rgb[i + 2] > 120) { sum += x; n++; }
+        if (Math.abs(p.rgb[i] - r0) + Math.abs(p.rgb[i + 1] - g0) + Math.abs(p.rgb[i + 2] - b0) > 12) { sum += x; n++; }
       }
     return n ? sum / n : NaN;
   }
@@ -393,6 +396,9 @@ describe('a group that sways', () => {
 
     it('bends a spot\'s shadow on the ground', async () => {
       high();
+      // the lamp is low and throws the tip further than the high view reaches, so it looks along the shadow
+      r.camera.target = [30, 0, 0];
+      r.camera.position = [30, -60, 260];
       const { lo, hi } = extremes(TREE, HEIGHT);
       const LAMP: [number, number, number] = [-60, 0, 120];
       const pool = new LightPool(16);
@@ -412,13 +418,14 @@ describe('a group that sways', () => {
     it('bends the contact shade the occlusion\'s prepass lays beside it', async () => {
       const { lo, hi } = extremes(TREE, HEIGHT);
       expect(hi.d - lo.d).toBeGreaterThan(4);
-      const backdrop = { mesh: wall(2, 80, 70), matrices: placed(0, 0, 0), albedo: [0.6, 0.6, 0.6] as [number, number, number], roughness: 0.9 };
+      // a pale wall in a bright room, and a reach of eight units: the shade is faint, and this is where it is plain
+      const backdrop = { mesh: wall(2, 80, 70), matrices: placed(0, 0, 0), albedo: [0.9, 0.9, 0.9] as [number, number, number], roughness: 0.9 };
       const slim = (): GameGroup => ({ ...post(TREE), mesh: column(6, 1, HEIGHT) });
       // a patch of the wall a unit outside the crown's left edge when the crown is least bent, and well clear of it when it is most
       const z = 34;
       const left = swayAt(TREE, WIND, lo.t, 0, 0, z)[0] - 3 - 1;
       const probe: [number, number, number] = [left, 2, z];
-      r.look = { ...r.look, ambient: 0.8, occlusion: 3, occlusionRadius: 4, occlusionDirect: 0 };
+      r.look = { ...r.look, ambient: 2, occlusion: 3, occlusionRadius: 8, occlusionDirect: 0 };
       const on0 = await drawnAt([backdrop, slim()], lo.t, 'occlusion low');
       const on1 = await drawnAt([backdrop, slim()], hi.t, 'occlusion high');
       r.economy = { ...r.economy, occlusion: false };
