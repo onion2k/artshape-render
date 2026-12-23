@@ -46,6 +46,16 @@ Until there are:
   box and rounded profile corners, for a toy's moulded edges, and `lowpoly.ts`: flat-faced
   solids for faceted scenery, with `parts/lowpoly.ts` the trees made of them), `parts/`,
   `pattern/`, `assembly/` and `dsl/`. All of it is pure and runs under node.
+- **Parts cast into each other** are `mesh/nearest.ts` (the signed distance to
+  a mesh), `assembly/joins.ts` (which parts cross, where and how squarely) and
+  `assembly/blend.ts` (the shape they share, and the vertices moved onto it),
+  with `blend.worker.ts` and `blend.client.ts` to run it off the thread. Its
+  figures are at the top of `blend.ts`, each a share of a blend's width. They
+  were tuned together, against the exact shape of crossing cylinders and
+  spheres (`blend.test.ts`) and by eye, so a change to one is a change to all.
+  `blend.counts.test.ts` holds the work it does, in lookups and triangles, to
+  a tenth either way. Nothing blends unless a sketch says `joins cast` or a
+  page asks, and the game path never does.
 - **The thing without its picture.** A renderer's arithmetic lives in pure
   functions beside it and is tested under node. Examples are `fogUniform`
   and `viewDepth` in `fog.ts`, `sunShadowMatrix` in `shadows.ts`,
@@ -503,8 +513,8 @@ For anything new on the game path, say what it does:
 | Gate | Holds | Baseline | Tolerance |
 | --- | --- | --- | --- |
 | typecheck | every source compiles, GPU tests included | none | exact |
-| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,464 tests in 88 files with the view at rest | none | exact |
-| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards, sway, spans, and for the still life the film's grain, the bands a traced frame takes, the viewer at rest, the table's baked light, the clean and the brushed trace, the stones in their settings, the trace shown at rest and the picture to keep; 611 tests in 67 files with those, and seven in two files skipped unless asked (the perf gate among them), ~70 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`), and a film that does not say where its grain goes to v0.51.0's (`film-golden.json`) | per test |
+| node suite | the maths, meshes, parts and DSL, and the game path's arithmetic; 1,577 tests in 95 files with the parts cast together | none | exact |
+| GPU suite | pixel properties: it draws, the look, the rungs, fog, shadows, occlusion, overflow, grass, antialiasing, the toon light, the toy finish, particles fogged by their own distance, clear water, its finish, its mirror, its ripples, its foam, its shallows, its detail layer, its sparkles' drift, its sun lane, caustic glow and foam grain, its splash rings, cards, sway, spans, and for the still life the film's grain, the bands a traced frame takes, the viewer at rest, the table's baked light, the clean and the brushed trace, the stones in their settings, the trace shown at rest, the picture to keep and a trace of more than 256 meshes; 616 tests in 68 files with those, and seven in two files skipped unless asked (the perf gate among them), ~70 s on an M4 Pro | none: no golden pictures, but clear water with nothing new asked is held to v0.29.0's pixel hashes (`clear-golden.json`) and a game asking for no cards to v0.30.0's (`cards-golden.json`), and a film that does not say where its grain goes to v0.51.0's (`film-golden.json`) | per test |
 | perf:gpu | each scene's frame, by adapter; `standard` was 0.60 ms on an M4 Pro (`apple/metal-3`) | `src/game/__tests__/perf-baseline.json` | ±15% both ways: five runs of the unchanged tree spread 0.59–0.64 ms, and it failed a frame with the occlusion off (40% quicker) and one with four times the fog's steps (51% slower). An adapter with no baseline passes and says so. Run it on a quiet machine: another app on the GPU (an image generator was seen to) moves it 10–30%, and then a change is judged against its parent commit run alternately instead. |
 
 **Missing, and each is a house rule this project does not yet meet:**

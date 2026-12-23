@@ -51,6 +51,8 @@ export type Action =
 export type Stmt =
   | { kind: 'use'; names: string[]; span: Span }
   | { kind: 'material'; words: string[]; span: Span }
+  /** How parts of one metal meet: cast into each other, or soldered. `value` is how strongly, on "cast" alone. */
+  | { kind: 'joins'; how: 'cast' | 'soldered'; value?: Expr; span: Span }
   | { kind: 'let'; name: string; value: Expr; span: Span }
   | { kind: 'seed'; value: Expr; span: Span }
   | { kind: 'part'; name: string; value: Expr; material?: string[]; glow?: Expr; engravings: Expr[]; span: Span }

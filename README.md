@@ -50,6 +50,11 @@ would cost them something for nothing.
 - **Every mesh carries surface coordinates in millimetres** beside its
   0..1 uv, so a groove is the same width on a plate, a wire and a bead,
   and engraving and lettering are cut in real sizes.
+- **Parts of one metal cast into each other, when asked** — `blendParts` in
+  `assembly/blend.ts` moves the surface near a crossing onto one smooth shape
+  that both parts share, and leaves each part its own mesh, so engraving,
+  enamel, picking and instancing carry on. In the language it is `joins cast`;
+  a sketch that does not say it builds what it did.
 - **One material model, two renderers.** A raster path fast enough to
   work in, and a path tracer — fetched only when a traced frame is asked
   for — that is the honest answer the raster is held to.
@@ -71,9 +76,9 @@ would cost them something for nothing.
     npm install github:onion2k/artshape-render
 
 It ships TypeScript sources rather than a build, and expects a bundler
-that compiles them — Vite, as both current consumers use. There are two
-web workers inside it (the traced scene's BVH, and body counting), both
-constructed by the library itself so their URLs resolve against its own
+that compiles them — Vite, as both current consumers use. There are three
+web workers inside it (the traced scene's BVH, body counting, and casting
+parts together), all constructed by the library itself so their URLs resolve against its own
 files; a consumer needs to do nothing about them beyond not pre-bundling
 the package.
 
@@ -113,6 +118,22 @@ viewer.setFilm({ grainOn: 'picture' });
   from shadow to middle. Laid on the light, as it is unless asked, it is
   strongest in the dark and lifts a black page.
 
+A sketch that says `joins cast` compiles to its plain parts, with how strongly
+in `sketch.cast`. Casting them is the page's to ask for, since it takes from a
+tenth of a second to several:
+
+```ts
+import { createBlender } from 'artshape-render/assembly/blend.client';
+
+const blender = createBlender();
+const { assembly, cast, metal } = sketch!;
+if (cast) {
+  // null when a newer ask overtook this one
+  const joined = await blender.ask(assembly, cast, metal ?? 'gold');
+  if (joined) viewer.setInstanced(groupByMesh(joined));
+}
+```
+
 Or drive the renderer directly with your own meshes and no language at
 all: `render/renderer` takes instance groups of positions, normals and
 matrices, and `mmPerUnit` converts if millimetres are not your unit.
@@ -128,7 +149,7 @@ deliberate — where the sketches live is the application's business.
     src/mesh/       the four generators, deformation, wear, engraving, rounded edges
     src/parts/      the catalogue of parts and their anchors
     src/pattern/    symmetries
-    src/assembly/   placements, grouping by mesh, body counting
+    src/assembly/   placements, grouping by mesh, body counting, joins and the cast blend
     src/render/     the renderer, the tracer, the bakes, materials, the viewer
     src/dsl/        the language: lexer, parser, evaluator, builtins
     src/game/       the other renderer: forward, every frame, many lights, grass
@@ -913,8 +934,8 @@ page's canvas left as it was.
 
 ## Checking it
 
-    npm test          1,464 tests, node
-    npm run test:gpu  611 tests, headless Chrome with a real device
+    npm test          1,577 tests, node
+    npm run test:gpu  616 tests, headless Chrome with a real device
     npm run perf:gpu  the game path's frame, held to a baseline for this GPU
     npm run typecheck
 

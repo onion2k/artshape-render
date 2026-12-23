@@ -48,6 +48,16 @@ Roughly bottom-up, from the math to the device:
 - **Part builders** (`src/parts/__tests__`) — one file per part module,
   checking anchors, bounds, well-formedness across the real option space,
   and enamel wiring.
+- **Parts cast into each other** (`src/assembly/__tests__/joins.test.ts`,
+  `blend*.test.ts`, `src/mesh/__tests__/nearest.test.ts`) — the distance to a
+  mesh against a sphere's, a box's and a cylinder's own; which parts cross and
+  which are never joined; and the blend against the exact shape of two solids,
+  worked out from their own distances. Then what must hold of any blend: the
+  two surfaces face one way where they meet, no crack or flat triangle, no more
+  bodies than before, nothing moved out of its reach, and one answer whatever
+  order the parts are listed in. `blend.counts.test.ts` counts the work, since
+  a count does not change with how busy the machine is; record it again when
+  the cut is meant to change.
 - **Outline, deform, and wear** (`src/geom/__tests__/outline*.test.ts`,
   `src/mesh/__tests__/deform*.test.ts`, `wear*.test.ts`) — leaf and petal
   silhouettes, the cup/curl/twist/ruffle/relief deformation fields, and the

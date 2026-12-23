@@ -101,13 +101,31 @@ fn brushedG1(w: vec3f, a: vec2f) -> f32 {
 }
 `;
 
+/** The groups the tracer's table holds as it is built unless a piece has more. */
+const GROUPS = 256;
+/** The most it can be built to hold: one uniform binding at the default limits, 65,536 bytes at 16 a group. */
+const MOST_GROUPS = 4096;
+
+/**
+ * The length of table to build the tracer with for a piece of so many groups.
+ * Each length is a pipeline to compile, so they double, and a piece that grew
+ * a little finds the one it had.
+ */
+export function groupCapacity(groups: number): number {
+  if (groups > MOST_GROUPS) throw new Error(`the path tracer takes at most ${MOST_GROUPS} groups, and this piece has ${groups}`);
+  let capacity = GROUPS;
+  while (capacity < groups) capacity *= 2;
+  return capacity;
+}
+
 /**
  * The tracer's source: as it is; or built to leave no speckles, as
  * `RendererOptions.cleanTrace` says; or with brushed metal as metal that has
  * been brushed, as `RendererOptions.brushedTrace` does; or with stones that
- * their settings were cut for, as `RendererOptions.seatedStones` does.
+ * their settings were cut for, as `RendererOptions.seatedStones` does. And with
+ * a table of `groups` groups, as `groupCapacity` chooses.
  */
-export function traceSource({ clean = false, brushed = false, seated = false }: { clean?: boolean; brushed?: boolean; seated?: boolean } = {}): string {
+export function traceSource({ clean = false, brushed = false, seated = false, groups = GROUPS }: { clean?: boolean; brushed?: boolean; seated?: boolean; groups?: number } = {}): string {
   const tame = (light: string) => (clean ? `tame(${light}, scattered)` : light);
   return `
 ${FRAME_STRUCT}
@@ -213,7 +231,7 @@ struct Params {
 @group(2) @binding(3) var<storage, read> positions: array<f32>;
 @group(2) @binding(4) var<storage, read> attrs: array<f32>;
 // the groups are few, and a uniform keeps the storage buffers within the stage's limit
-struct Groups { items: array<vec4u, 256> };
+struct Groups { items: array<vec4u, ${groups}> };
 @group(2) @binding(5) var<uniform> groupTable: Groups;
 @group(2) @binding(6) var<storage, read> inverses: array<mat4x4f>;
 @group(2) @binding(8) var accumIn: texture_2d<f32>;
@@ -1148,10 +1166,13 @@ const PARAMS_STRIDE = 256;
 const PARAMS_SIZE = 128;
 
 export class PathTracer {
-  // assigned when it compiles, off the main thread; no sample is taken before `compiled`
-  private pipeline!: GPUComputePipeline;
-  /** Whether the pipeline has compiled: a frame before then takes no sample and comes back. */
-  compiled = false;
+  /** A pipeline for each length of group table asked for, null until it has compiled, off the main thread. */
+  private pipelines = new Map<number, GPUComputePipeline | null>();
+  /** The length of the group table the scene in hand is traced with. */
+  private capacity = GROUPS;
+  private compile: (capacity: number) => void;
+  /** Whether the scene's pipeline has compiled: a frame before then takes no sample and comes back. */
+  get compiled() { return !!this.pipelines.get(this.capacity); }
   private params: GPUBuffer;
   private sceneBuffers: GPUBuffer[] = [];
   private accum: GPUTexture[] = [];
@@ -1210,33 +1231,47 @@ export class PathTracer {
         { binding: 12, visibility: c, texture: { sampleType: 'unfilterable-float' } },
       ],
     });
-    const module = shader(device, traceSource(build), 'path tracer');
-    device.createComputePipelineAsync({
-      label: 'path tracer',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [frameLayout, this.materialLayout, this.layout] }),
-      compute: { module, entryPoint: 'main' },
-    }).then((p) => { this.pipeline = p; this.compiled = true; }, (err) => console.error('path tracer failed to compile:', err));
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [frameLayout, this.materialLayout, this.layout] });
+    this.compile = (capacity) => {
+      if (this.pipelines.has(capacity)) return;
+      this.pipelines.set(capacity, null);
+      const label = capacity === GROUPS ? 'path tracer' : `path tracer, ${capacity} groups`;
+      const module = shader(device, traceSource({ ...build, groups: capacity }), label);
+      device.createComputePipelineAsync({ label, layout, compute: { module, entryPoint: 'main' } })
+        .then((p) => { this.pipelines.set(capacity, p); }, (err) => console.error(`${label} failed to compile:`, err));
+    };
+    // the usual one straight away, so that it is there by the time a scene is
+    this.compile(GROUPS);
     this.params = device.createBuffer({ label: 'trace params', size: PARAMS_STRIDE * MAX_BANDS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.skyTexture = device.createTexture({ label: 'sky cdf', size: [1, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   }
 
-  /** The scene to trace, with the table's record and the cushion's baked height; rebuilt whenever the piece changes. */
+  /**
+   * The scene to trace, with the table's record and the cushion's baked height;
+   * rebuilt whenever the piece changes. A piece of more groups than the usual
+   * tracer holds compiles a longer one, and is not traced until it has.
+   * Throws for more groups than any can hold, and is then left with no scene.
+   */
   setScene(scene: TracedScene, ground: GPUBuffer, cushion: GPUTextureView) {
     const { device } = this.ctx;
     for (const b of this.sceneBuffers) b.destroy();
+    // none until the new one is up: a refused piece must not leave the last one to be traced in its place
+    this.sceneBuffers = [];
+    this.reset();
+    this.capacity = groupCapacity(scene.groups.length / 4);
+    this.compile(this.capacity);
     const upload = (data: ArrayBufferView, label: string, usage: GPUBufferUsageFlags, minSize = 16) => {
       const size = Math.max(minSize, Math.ceil(data.byteLength / 16) * 16);
       const b = device.createBuffer({ label, size, usage: usage | GPUBufferUsage.COPY_DST });
       if (data.byteLength) device.queue.writeBuffer(b, 0, data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
       return b;
     };
-    if (scene.groups.length > 256 * 4) throw new Error('the path tracer takes at most 256 groups');
     this.sceneBuffers = [
       upload(scene.nodes, 'bvh nodes', GPUBufferUsage.STORAGE),
       upload(scene.triangles, 'bvh triangles', GPUBufferUsage.STORAGE),
       upload(scene.positions, 'trace positions', GPUBufferUsage.STORAGE),
       upload(scene.attributes, 'trace attributes', GPUBufferUsage.STORAGE),
-      upload(scene.groups, 'trace groups', GPUBufferUsage.UNIFORM, 256 * 16),
+      upload(scene.groups, 'trace groups', GPUBufferUsage.UNIFORM, this.capacity * 16),
       upload(scene.inverses, 'trace inverses', GPUBufferUsage.STORAGE),
     ];
     this.groundBuffer = ground;
@@ -1315,7 +1350,8 @@ export class PathTracer {
    * before it runs the encoder, so bands sharing one would all be the last.
    */
   private band(encoder: GPUCommandEncoder, frameBind: GPUBindGroup, materialBind: GPUBindGroup, camera: TraceCamera, groundOn: boolean, room: number, slot: number): number {
-    if (!this.output || !this.groundBuffer || !this.cushionView || !this.accum.length || this.done) return 0;
+    const pipeline = this.pipelines.get(this.capacity);
+    if (!pipeline || !this.hasScene || !this.output || !this.groundBuffer || !this.cushionView || !this.accum.length || this.done) return 0;
     const { device } = this.ctx;
     const read = this.accum[0], write = this.accum[1];
     const rows = Math.max(8, Math.min(this.height - this.cursor, Math.ceil(room / this.width / 8) * 8));
@@ -1347,7 +1383,7 @@ export class PathTracer {
       ],
     });
     const pass = encoder.beginComputePass({ label: 'path trace' });
-    pass.setPipeline(this.pipeline);
+    pass.setPipeline(pipeline);
     pass.setBindGroup(0, frameBind);
     pass.setBindGroup(1, materialBind);
     pass.setBindGroup(2, bind);

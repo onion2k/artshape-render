@@ -217,6 +217,34 @@ export function parse(source: string): Program {
 
   // --- statements ---
 
+  /** Whether the next token could begin a statement, or there is no next token. */
+  const atStatementEnd = () => peek().kind === 'eof' || (atIdent() && isStatementKeyword(peek().text));
+
+  /**
+   * "joins cast", "joins cast 0.5" or "joins soldered". The number is optional
+   * and needs no mark to end it: every statement begins with a keyword, so
+   * anything else after "cast" is the number.
+   */
+  function parseJoins(start: Span): Stmt {
+    next();
+    // a missing word is reported on "joins" itself, not on whatever line comes next
+    if (atStatementEnd()) {
+      throw new DslError('joins needs a word after it — "cast" or "soldered"', start);
+    }
+    if (!at('cast') && !at('soldered')) {
+      throw new DslError(`joins are "cast" or "soldered", found "${describe(peek())}"`, peek().span);
+    }
+    const how = next().text as 'cast' | 'soldered';
+    if (how === 'soldered') {
+      if (!atStatementEnd()) {
+        throw new DslError('"joins soldered" takes no number — only "cast" has a strength', peek().span);
+      }
+      return { kind: 'joins', how, span: spanFrom(start) };
+    }
+    const value = atStatementEnd() ? undefined : parseExpr();
+    return { kind: 'joins', how, value, span: spanFrom(start) };
+  }
+
   function parseStatement(): Stmt {
     const start = peek().span;
 
@@ -231,6 +259,8 @@ export function parse(source: string): Program {
       next();
       return { kind: 'material', words: parseMaterial(), span: spanFrom(start) };
     }
+
+    if (at('joins')) return parseJoins(start);
 
     if (at('seed')) {
       next();
@@ -267,7 +297,7 @@ export function parse(source: string): Program {
     }
 
     throw new DslError(
-      `expected use, material, seed, let, part, unit or form, found "${describe(peek())}"`,
+      `expected use, material, joins, seed, let, part, unit or form, found "${describe(peek())}"`,
       peek().span,
     );
   }
@@ -283,7 +313,7 @@ const ACTION_KEYWORDS = [
 ];
 const isActionKeyword = (text: string) => ACTION_KEYWORDS.includes(text);
 
-const STATEMENT_KEYWORDS = ['use', 'material', 'let', 'part', 'unit', 'form', 'seed'];
+const STATEMENT_KEYWORDS = ['use', 'material', 'joins', 'let', 'part', 'unit', 'form', 'seed'];
 const isStatementKeyword = (text: string) => STATEMENT_KEYWORDS.includes(text);
 
 const describe = (token: Token) => (token.kind === 'eof' ? 'end of sketch' : token.text);

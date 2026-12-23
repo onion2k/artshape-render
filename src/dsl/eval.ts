@@ -98,6 +98,34 @@ interface Context {
   importing: Set<string>;
   /** One evaluation per sketch per compile, however many times it is used. */
   cache: Map<string, Sketch>;
+  /**
+   * What the sketch being compiled says of its joins, and its default metal.
+   * They govern everything it builds, what it brings in by "use" included.
+   */
+  root: Standing;
+}
+
+interface Standing {
+  cast: boolean;
+  metal?: string;
+}
+
+/**
+ * The "joins" and "material" lines that hold for a whole sketch. They may stand
+ * below the form that they govern, so they are read before anything is built.
+ * Only their words are read here; errors, and the strength, which may use a
+ * "let" above it, are left to the statement's own turn.
+ */
+function standing(program: Program): Standing {
+  const found: Standing = { cast: false };
+  for (const statement of program.statements) {
+    if (statement.kind === 'joins') found.cast = statement.how === 'cast';
+    if (statement.kind === 'material') {
+      const two = statement.words.slice(0, 2).join(' ');
+      found.metal = metals[two] ? two : statement.words[0];
+    }
+  }
+  return found;
 }
 
 export interface Sketch {
@@ -107,6 +135,8 @@ export interface Sketch {
   /** Default material for anything that did not name its own. */
   metal?: string;
   finish?: string;
+  /** How strongly the parts are cast into each other, 1 as `joins cast` says it; absent where they are soldered. */
+  cast?: number;
   formName: string;
 }
 
@@ -122,6 +152,7 @@ export function evaluate(program: Program, options: CompileOptions = {}): Sketch
     resolve: options.resolve,
     importing: new Set(),
     cache: new Map(),
+    root: standing(program),
   });
 }
 
@@ -183,6 +214,9 @@ function evaluateIn(program: Program, ctx: Context): Sketch {
   /** The sketch's seed: mixed into every rnd(), so "seed 7" reshuffles them all. */
   let seed = 0;
   const settle = (v: Value): Value => (isJitter(v) ? sampleOnce(v, 'arithmetic') : v);
+  /** This sketch's own default metal, which an imported one keeps however its user is drawn. */
+  const ownMetal = standing(program).metal;
+  let cast: number | undefined;
   const units = new Map<string, Assembly>();
   const forms = new Map<string, Assembly>();
   const partCache = new Map<Expr, Part>();
@@ -397,6 +431,12 @@ function evaluateIn(program: Program, ctx: Context): Sketch {
 
   // --- actions ---
 
+  /**
+   * The metal a part will be in once the sketch is done. Undefined is a metal
+   * left to the page to choose, the same for every part that is left so.
+   */
+  const metalOf = (part: Part) => part.material?.metal ?? ownMetal ?? ctx.root.metal;
+
   function runActions(assembly: Assembly, actions: Action[]) {
     const placed = new Map<string, Placed>();
     const fillets = filletMemo;
@@ -460,7 +500,10 @@ function evaluateIn(program: Program, ctx: Context): Sketch {
           offset: action.placement.offset ? num(action.placement.offset) : 0,
           scale: action.placement.scale ? num(action.placement.scale) : 1,
         }, action.span);
-        solderFillet(assembly, owner, anchor, placement, anchorName, fillets);
+        // parts of one metal that are cast into each other have no solder between them
+        if (!ctx.root.cast || metalOf(owner.part) !== metalOf(placement.part)) {
+          solderFillet(assembly, owner, anchor, placement, anchorName, fillets);
+        }
         const name = action.placement.as ?? nameOf(action.part);
         if (name) placed.set(name, placement);
         continue;
@@ -526,6 +569,21 @@ function evaluateIn(program: Program, ctx: Context): Sketch {
         checkMaterial(m, statement.span);
         defaultMetal = m.metal;
         defaultFinish = m.finish;
+        break;
+      }
+
+      case 'joins': {
+        // only the sketch being compiled has its say: see Context.root
+        cast = undefined;
+        if (statement.how === 'soldered') break;
+        const value = statement.value ? evalExpr(statement.value) : 1;
+        if (typeof value !== 'number' || !(value > 0)) {
+          throw new DslError(
+            '"joins cast" takes a number above 0: 1 is full strength, 0.5 half as strong',
+            statement.value!.span,
+          );
+        }
+        cast = value;
         break;
       }
 
@@ -600,6 +658,7 @@ function evaluateIn(program: Program, ctx: Context): Sketch {
     partSpans,
     metal: defaultMetal,
     finish: defaultFinish,
+    ...(cast === undefined ? {} : { cast }),
     formName: lastForm,
   };
 }
