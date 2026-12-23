@@ -6,6 +6,7 @@ import { MeshBuilder, type Mesh } from '../../mesh/types';
 import { painted, split } from '../../mesh/paint';
 import { boulder } from '../../parts/lowpoly';
 import type { GameGroup, Span } from '../renderer';
+import { reliefOf, type GroupSurface, type Relief } from '../surface';
 
 /** A flat square of `size`, facing up. */
 function plane(size: number): Mesh {
@@ -101,6 +102,32 @@ export function swayStandard(swaying: boolean): GameGroup[] {
     trees.set([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, 3, 0, x, y, 0, 1], i * 16);
   }
   return [ground, { mesh: standardScene()[1].mesh, matrices: trees, albedo: [0.12, 0.38, 0.1], roughness: 0.8, ...(swaying ? { sway: { strength: 0.25, from: 0.1, height: 1 } } : {}) }];
+}
+
+/**
+ * The standard scene with its four hundred boxes made surfaces, half a painted metal worn at its edges and half a bare
+ * one, and its ground a rock, each wearing a relief and lit by what reaches it; or, with `surfaced` false, the same
+ * three groups with none, so that the pair's difference is what the material costs. It is for a physically based look.
+ */
+export function surfacedStandard(surfaced: boolean): GameGroup[] {
+  const [ground, boxes] = standardScene();
+  const made = (g: GameGroup, surface: GroupSurface): GameGroup => (surfaced ? { ...g, surface } : g);
+  const half = (from: number): GameGroup => ({ ...boxes, matrices: boxes.matrices.slice(from * 16, (from + 200) * 16), count: 200, roughness: 0.4 });
+  return [
+    made(ground, { relief: 1, scale: 0.2, slope: 1, cavity: 0.6, lit: 1 }),
+    made(half(0), { coat: 0.8, relief: 2, scale: 0.5, slope: 0.4, lit: 1, space: 'local', worn: { colour: [0.6, 0.6, 0.62], amount: 1 } }),
+    made(half(200), { metal: 1, relief: 2, scale: 0.5, slope: 0.4, lit: 1, space: 'local' }),
+  ];
+}
+
+/** Two reliefs for them, 256 across: soft lumps, and lines one way. */
+export function standardReliefs(): Relief[] {
+  const side = 256, turn = (Math.PI * 2) / side;
+  const relief = (f: (x: number, y: number) => number) => reliefOf(side, Float32Array.from({ length: side * side }, (_, i) => f(i % side, Math.floor(i / side))), 0.02);
+  return [
+    relief((x, y) => 0.5 + 0.25 * Math.sin(x * turn * 5) * Math.sin(y * turn * 7) + 0.2 * Math.sin((x + y) * turn * 23)),
+    relief((x) => 0.5 + 0.3 * Math.sin(x * turn * 40)),
+  ];
 }
 
 /**

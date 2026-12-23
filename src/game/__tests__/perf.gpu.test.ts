@@ -27,7 +27,7 @@ import { FLOW_CLEAR, FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, packFlow }
 import { packTexture } from '../texture';
 import leafAlpha from './fixtures/leaf-alpha-256.b64?raw';
 import { judge, median, recorded } from './perf';
-import { paintedStandard, shoreScene, spannedStandard, standardScene, swayStandard } from './scenes';
+import { paintedStandard, shoreScene, spannedStandard, standardReliefs, standardScene, surfacedStandard, swayStandard } from './scenes';
 import type { Emit } from '../particles';
 import type { Wash } from '../wash';
 
@@ -64,6 +64,8 @@ const FIRE: Emit[] = [
   { position: [0, 0, 0.5], velocity: [0, 0, 5], spread: 2, count: 45, life: 4, size: 1.2, growth: 0.5, colour: [0.08, 0.07, 0.07], fade: [0.75, 0.75, 0.78], alpha: 0.7, gravity: -0.1, floor: 0 },
   { position: [0, 0, 0.5], velocity: [0, 0, 6], spread: 5, count: 12, life: 1.5, size: 0.15, colour: [1, 0.55, 0.1], fade: [0.5, 0.05, 0.02], alpha: 0, gravity: 0.3, floor: 0 },
 ];
+/** The same fire in motes, as many and as big: its smoke lumpy and lit by the sun, its embers drawn out along their flight. */
+const FIRE_MOTES: Emit[] = [{ ...FIRE[0], shape: 'puff', lit: true }, { ...FIRE[1], shape: 'streak' }];
 /** A rotor's air over the fire: a hub a few units above the smoke's top, blowing it down and out. */
 const FIRE_WASH: Wash = { position: [0, 0, 14], radius: 5, speed: 15, reach: 20 };
 /** The same air at a thousandth of the speed: the particles are where they would be with none, and the update does all its sums. */
@@ -211,9 +213,9 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
   }
 
   /** The same, with a frame's fire emitted before each frame drawn. */
-  async function timeFire(): Promise<number> {
+  async function timeFire(fire = FIRE): Promise<number> {
     const view = target.createView();
-    const frame = () => { for (const e of FIRE) r.emit(e); r.frame(view, 'redraw', 1 / 60); };
+    const frame = () => { for (const e of fire) r.emit(e); r.frame(view, 'redraw', 1 / 60); };
     for (let i = 0; i < 10; i++) frame();
     await gpu.queue.onSubmittedWorkDone();
     const runs: number[] = [];
@@ -477,6 +479,21 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     console.log(`the sway's cost over 400 trees: ${(measured['standard sway'] - measured['standard trees']).toFixed(3)} ms; with the rung off ${(measured['standard sway still'] - measured['standard trees']).toFixed(3)} ms`);
     r.wind = { ...r.wind, strength: 0 };
     r.time = 0;
+    // the made surface: the standard scene in a physically based look, its groups plain and then surfaced with a relief each,
+    // and with the reliefs off the rung, so the material's cost and the reliefs' are each a pair's difference
+    r.look = { ...plain, shading: 'pbr' };
+    r.setRelief(standardReliefs());
+    r.setStatic(surfacedStandard(false));
+    measured['standard pbr'] = await time();
+    r.setStatic(surfacedStandard(true));
+    await r.prepare();
+    measured['standard surface'] = await time();
+    r.economy = { ...FULL_ECONOMY, shadows: true, relief: false };
+    measured['standard surface smooth'] = await time();
+    r.economy = { ...FULL_ECONOMY, shadows: true };
+    console.log(`the made surface's cost over the standard scene: ${(measured['standard surface'] - measured['standard pbr']).toFixed(3)} ms; with the reliefs off the rung ${(measured['standard surface smooth'] - measured['standard pbr']).toFixed(3)} ms`);
+    r.setRelief(null);
+    r.look = plain;
     r.setStatic(standardScene());
     // the fire over the standard scene: four seconds of it let fill the pool first, then timed as it burns, with a wash, and with a wash that blows too gently to move anything
     for (let i = 0; i < 300; i++) { for (const e of FIRE) r.emit(e); r.frame(view, 'redraw', 1 / 60); }
@@ -504,6 +521,14 @@ describe.skipIf(!import.meta.env.VITE_PERF)('the game path, timed', () => {
     r.particleFog = 'behind';
     measured['standard fire msaa'] = await timeFire();
     r.look = plain;
+    // and in motes, the plain fire cleared away and theirs let fill the pool. Last of the fires, since once there has been a mote the whole pool is drawn by their build
+    r.clearParticles();
+    r.askMotes();
+    await r.prepare();
+    for (let i = 0; i < 300; i++) { for (const e of FIRE_MOTES) r.emit(e); r.frame(view, 'redraw', 1 / 60); }
+    await gpu.queue.onSubmittedWorkDone();
+    measured['standard fire motes'] = await timeFire(FIRE_MOTES);
+    console.log(`the motes' cost over the plain fire: ${(measured['standard fire motes'] - measured['standard fire']).toFixed(3)} ms, ${r.particles.live} slots in the run`);
     console.log(`blades drawn at the home view: ${home.near} near, ${home.far} far`);
     console.log(`the focus's cost over the standard scene: ${(measured['standard focus'] - measured.standard).toFixed(3)} ms, at four samples ${(measured['standard focus msaa'] - measured['standard msaa']).toFixed(3)} ms`);
 

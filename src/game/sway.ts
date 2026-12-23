@@ -151,6 +151,9 @@ fn swayPlace(world: vec4f, position: vec3f, m2: vec4f, m3: vec4f) -> vec4f {
 }
 `;
 
+/** The same read from the third bind group, for the made surface's own swaying build, whose second is the surface's. */
+export const SWAY_BINDINGS_THIRD_WGSL = SWAY_BINDINGS_WGSL.replaceAll('@group(1)', '@group(2)');
+
 /** Where the scene shader's vertex stage and the depth pass's put the placement into the world, and what they put there. */
 export const SWAY_SPLICES = {
   scene: {

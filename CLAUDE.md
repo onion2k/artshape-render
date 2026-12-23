@@ -84,7 +84,7 @@ each pins today:
 | ooergolf | v0.45.0 | game |
 | snappy | v0.48.0 | game, with grass |
 | chopdrop | v0.25.0 | game |
-| pushminer | v0.23.0 | game |
+| pushminer | v0.51.0 | game |
 | artshape-game-template | v0.22.2 | game |
 | coinpush | v0.16.0 | game |
 | artshape (the still-life viewer) | v0.54.0 | render (`Viewer`) |
@@ -395,6 +395,37 @@ What to copy the shape of:
   `VITE_GOLDEN=1`, the scene in `focusscene.ts`). `perf:gpu` has `standard focus` and `standard focus msaa`, and holds
   the focus to 0.5 ms over `standard` on the reference adapter.
 
+- **Particles that are lit, land and are drawn out:** the motes (`motes.ts`, `Emit.shape` from `'puff'` on, `Emit.lit`,
+  `Emit.bounce`, `askMotes`, v0.55.0). A second build of the particles' draw shader, spliced out of `DRAW_WGSL` so that
+  the plain one is the text it was (`particlefog.test.ts` holds it by hash, so the struct's field names stay), compiled
+  by the first mote emitted or by `askMotes` (`prepare()` waits), one pipeline a way the pool is drawn (one sample,
+  four, and the fogged). Once one has been packed the whole pool goes through it, and the old shapes are the same to the
+  pixel in either. It reads the scene's own frame, its lights and their grid (`lightgrid.ts`), once a corner and not once
+  a pixel. `motes.test.ts` holds the packing and the splices; `motes.gpu.test.ts` each shape, the light and the dark, the
+  landing, every rung, and that a game asking for none compiles none; `perf:gpu` has `standard fire motes`. `clearParticles` forgets the bursts and writes
+  nothing: the update and the draw cover the run from the oldest burst known of.
+
+- **A material a group asks for, with numbers of its own and numbers on its mesh:** the made surface (`surface.ts`,
+  `GameGroup.surface`, `Mesh.surface`, `setRelief`, v0.55.0). `surface.ts` is the pure side: `checkSurface` and
+  `checkRelief` (refusals by name), `packSurface` (the group's sixteen floats), `packSurfaceVertices` (a vertex's eight
+  floats in twelve bytes, at locations 3 and 12, which only the painted build uses besides), `reliefOf` (a height made a
+  slope, a height and a roughness), and `SURFACE_SPLICES`, spliced into the scene shader's text so that every other
+  build is the text it was. The floats a vertex are named in `mesh/types.ts`, since `mergeMeshes` carries them. A second
+  bind group (group 1, as the painted's and the sway's) holds the group's uniform, the reliefs, their sampler, the
+  rung and the grid of the lights. The grid (`lightgrid.ts`, `gridLights`) says which lights reach each of 24 by 24
+  squares over all of them, as numbers in the list's order, so a pixel asks after its own square's and the sums are the
+  same to the byte: it is worked out in `setLights` once a surface has been asked for (0.03 ms for 120 lights), and no
+  other build reads it. `lightgrid.test.ts` holds that no light that reaches a place is left out, along any two axes;
+  `surface.gpu.test.ts` that the picture is the one every light asked in turn gives, whenever the lights were set. One that sways has the sway's group third (`SWAY_BINDINGS_THIRD_WGSL`, `SURFACED_SWAY_VARIANTS`, eight builds
+  more, compiled by `askSway` for the first that does and none of the plain swaying ones), and stands still in a toon
+  look, its shadows with it (`bends`). `SURFACED_VARIANTS` is eight builds, physically based and unpatterned, compiled
+  when `setStatic` or `setDynamic` is first handed a surface (`askSurface`, `prepare()` waits, four samples too if
+  asked). With no relief set the rung is off, so that a surface asking for one is smooth to the pixel, and a kept half
+  is baked again when that changes. `surface.test.ts` holds the packing, the refusals, the relief, the merge, every rung's
+  text and the count of what goes from vertex to fragment (twelve of the sixteen a device must allow);
+  `surface.gpu.test.ts` metal against paint, the relief on and off, fixed to the world and to the thing, a stretched
+  normal, `lit`, the glow, two groups' numbers, kept against redrawn at one sample and four, toon, the ladder, clear
+  water, the pipeline count and the dispose. `perf:gpu` has `standard pbr`, `standard surface` and `standard surface smooth`.
 - **A vertex stage a group asks for, with its sum in two languages and its builds made when first handed it:** sway
   (`sway.ts`, `GameGroup.sway`, v0.50.0). `swayAt` is the bend (the placement's origin read for the grass's own
   gust, `gust` in `grass.ts`, on a steady lean; times a weight by height, nought at `from` and one at `height`;

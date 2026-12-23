@@ -23,6 +23,7 @@ import { emptyBuffer, shader, type Gpu } from '../gpu/context';
 import type { Camera } from '../gpu/camera';
 import { FINITE_WGSL } from './shaders';
 import { FOG_AHEAD_WGSL, FOG_PHASE_WGSL, FOG_STRUCT_WGSL } from './fog';
+import type { MoteSource } from './motes';
 import { AIR_WGSL, WASH_CAPACITY, WASH_EPSILON_MM, WASH_WGSL, WIND_AT, packWashes, packWind, type Wash } from './wash';
 
 /** Floats a particle: position and age, velocity and life, colour and
@@ -32,10 +33,17 @@ export const PARTICLE_STRIDE = 24;
 /** Floats an emitter: seven vec4s, the sixth the colour its particles fade to and whether they do, the seventh their shape and tumble. */
 export const EMITTER_STRIDE = 28;
 
-/** What a particle is drawn as: the soft disc it always was, or a leaf or a petal, each a signed distance on the same quad. */
-export type ParticleShape = 'disc' | 'leaf' | 'petal';
+/**
+ * What a particle is drawn as: the soft disc it always was, or a leaf or a petal, each a signed distance on the same
+ * quad; or a mote, which has a body and may be lit (`motes.ts`).
+ */
+export type ParticleShape = 'disc' | 'leaf' | 'petal' | 'puff' | 'chip' | 'shard' | 'streak' | 'drop';
 /** The shape's code in the pool: the disc is nought, so an emitter that says nothing takes the old path. */
-export const SHAPE_CODE: Record<ParticleShape, number> = { disc: 0, leaf: 1, petal: 2 };
+export const SHAPE_CODE: Record<ParticleShape, number> = { disc: 0, leaf: 1, petal: 2, puff: 3, chip: 4, shard: 5, streak: 6, drop: 7 };
+/** The first code that is a mote's, drawn by a build of its own once that is in. */
+const MOTE_FROM = SHAPE_CODE.puff;
+/** The most of its speed a mote may keep as it bounces. */
+const BOUNCE_MOST = 0.95;
 /** The most a leaf or a petal turns a second, in turns, unless the emitter says: a quarter, a slow tumble. */
 export const TUMBLE_DEFAULT = 0.25;
 /** Floats a sprite: position and size, colour and alpha. Two vec4s. */
@@ -81,6 +89,15 @@ export interface Emit {
    * wide) or `'petal'` (round at the top with a notch, to a point below).
    * A shaped particle tumbles: it turns at its own rate and folds edge-on
    * and back as it ages, both drawn from its own hash, so no two are alike.
+   *
+   * The rest are motes, whose build is compiled when the first is emitted
+   * (or `GameRenderer.askMotes` is called); one born before it is in is a
+   * disc. `'puff'` is smoke, dust or flame: lumpy, turning, torn at its edge
+   * and more so as it thins, and fading out into the floor it dies at.
+   * `'chip'` is a bit of stone, solid and faceted; `'shard'` a sliver of
+   * glass, seen through and flashing as it turns. `'streak'` is a spark,
+   * drawn out along its flight by how fast it goes, and `'drop'` a tear of
+   * whatever is thrown, clear when it is lit and molten when it is not.
    */
   shape?: ParticleShape;
   /**
@@ -90,6 +107,19 @@ export interface Emit {
    * no tumble to see.
    */
   tumble?: number;
+  /**
+   * Whether a mote is seen by the lamps and the sun that reach it, its
+   * `colour` then being what it is made of, as a mesh's is; it is black where
+   * none does. Left out, the colour is light of its own, as every other
+   * particle's is. Nothing but a mote reads it.
+   */
+  lit?: boolean;
+  /**
+   * The share of its speed a mote keeps when it lands on its `floor`, where
+   * it would have died: it bounces, slower each time, and lies there until its
+   * life is out. Nothing but a mote reads it.
+   */
+  bounce?: number;
 }
 
 /**
@@ -97,7 +127,9 @@ export interface Emit {
  * starts, how many, the ring's slot it fills from and the seed its particles
  * draw their chance from. The last vec4 is the colour they fade to and a one
  * if they do, so that a burst with no fade holds noughts there and the colour
- * is kept for life.
+ * is kept for life. In the seventh, `spare0` is whether a mote is lit and
+ * `spare1` how it bounces, noughts for all else; a particle has both in its
+ * one `spare`, as twice the first and the second.
  */
 export function packEmitter(d: Float32Array, o: number, e: Emit, count: number, slot: number, seed: number) {
   d[o] = e.position[0]; d[o + 1] = e.position[1]; d[o + 2] = e.position[2]; d[o + 3] = count;
@@ -109,7 +141,9 @@ export function packEmitter(d: Float32Array, o: number, e: Emit, count: number, 
   // the shape, and the tumble only with one: a disc packs noughts, whatever it was told to tumble
   const shape = SHAPE_CODE[e.shape ?? 'disc'] ?? 0;
   const tumble = e.tumble ?? TUMBLE_DEFAULT;
-  d[o + 24] = shape; d[o + 25] = shape > 0 && Number.isFinite(tumble) && tumble > 0 ? tumble : 0; d[o + 26] = 0; d[o + 27] = 0;
+  d[o + 24] = shape; d[o + 25] = shape > 0 && Number.isFinite(tumble) && tumble > 0 ? tumble : 0;
+  const mote = shape >= MOTE_FROM, bounce = e.bounce ?? 0;
+  d[o + 26] = mote && e.lit ? 1 : 0; d[o + 27] = mote && bounce > 0 ? Math.min(bounce, BOUNCE_MOST) : 0;
 }
 
 const STRUCTS = `
@@ -198,7 +232,7 @@ fn unitDir(a: f32, b: f32) -> vec3f {
     p.shape = e.shape;
     p.spin = e.tumble * 6.28318530718 * (0.5 + 0.5 * hash(s + 8u)) * select(-1.0, 1.0, hash(s + 9u) > 0.5);
     p.phase = hash(s + 10u) * 6.28318530718;
-    p.spare = 0.0;
+    p.spare = e.spare0 * 2.0 + e.spare1;
     particles[slot] = p;
   }
 }
@@ -230,7 +264,23 @@ fn unitDir(a: f32, b: f32) -> vec3f {
   p.vel.z -= frame.gravity * p.gravity * dt;
   p.pos += p.vel * dt;
   p.size += p.growth * dt;
-  if (p.pos.z < p.floor) { p.age = p.life; }
+  if (p.pos.z < p.floor) {
+    let bounce = p.spare - 2.0 * floor(p.spare * 0.5);
+    if (bounce > 0.0) {
+      // Its turn is told by its age, so one that turns slower from here has its angle set to where it is.
+      var spin = -p.spin * bounce;
+      p.pos.z = p.floor;
+      p.vel = vec3f(p.vel.xy * (0.35 + 0.5 * bounce), -p.vel.z * bounce);
+      // too slow to leave the floor by more than a hair of its own size: it lies where it is
+      if (p.vel.z * p.vel.z < frame.gravity * max(p.gravity, 0.0) * p.size * 0.5) {
+        p.vel = vec3f(0.0);
+        p.gravity = 0.0;
+        spin = 0.0;
+      }
+      p.phase += (p.spin - spin) * p.age;
+      p.spin = spin;
+    } else { p.age = p.life; }
+  }
   particles[i] = p;
 }
 
@@ -430,6 +480,9 @@ ${FOG_STRUCT_WGSL}${FOG_PHASE_WGSL}${FOG_AHEAD_WGSL}
 export const DRAW_OWN_WGSL = ownFogged(DRAW_WGSL, '@location(4) @interpolate(flat) shape: f32', 5, false);
 export const SPRITE_OWN_WGSL = ownFogged(SPRITE_WGSL, '@location(2) alpha: f32', 3, true);
 
+/** The ways the pool is drawn: into the scene, into the scene at several samples a pixel, or after the fog. */
+type Way = 'plain' | 'msaa' | 'own';
+
 export class Particles {
   readonly capacity: number;
   readonly maxEmitters: number;
@@ -483,6 +536,11 @@ export class Particles {
   private own: { draw: GPURenderPipeline; sprite: GPURenderPipeline; bind: GPUBindGroup } | null = null;
   private ownBuild: Promise<void> | null = null;
   private fogLayout: GPUBindGroupLayout | null = null;
+  /** The motes' build, once a game has asked for it: what it reads, a pipeline for each way the pool is drawn, and whether there has been a mote. */
+  private motes: { source: MoteSource; pipes: Map<Way, GPURenderPipeline>; building: Map<Way, Promise<void>> } | null = null;
+  private wearing = false;
+  private motePipeline: (way: Way, samples: number) => GPURenderPipelineDescriptor;
+  private samples = 1;
   private computeBind: GPUBindGroup;
   private drawBind: GPUBindGroup;
   private compiled = false;
@@ -568,6 +626,19 @@ export class Particles {
         multisample: { count: samples },
       };
     };
+    this.motePipeline = (way, samples) => {
+      const own = way === 'own';
+      // the plain build's own descriptor, with the motes' shader and what it reads
+      const plain = this.drawPipeline(samples, false, own);
+      const module = this.motes!.source.module(own);
+      return {
+        ...plain,
+        label: plain.label!.replace('particle', 'mote'),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [drawLayout, this.motes!.source.layout, ...(own ? [this.fogLayout!] : [])] }),
+        vertex: { ...plain.vertex, module },
+        fragment: { ...plain.fragment!, module },
+      };
+    };
     this.ready = Promise.all([
       device.createComputePipelineAsync({ label: 'particle emit', layout: compute, compute: { module, entryPoint: 'emit' } })
         .then((p) => { this.emitPipe = p; }),
@@ -587,7 +658,9 @@ export class Particles {
     if (this.pendingCount >= this.maxEmitters) return false;
     const count = Math.max(0, Math.min(Math.floor(e.count), this.capacity));
     if (count === 0) return true;
-    packEmitter(this.pending, this.pendingCount * EMITTER_STRIDE, e, count, this.cursor, this.seed++);
+    const mote = SHAPE_CODE[e.shape ?? 'disc'] >= MOTE_FROM;
+    if (mote && this.motesReady) this.wearing = true;
+    packEmitter(this.pending, this.pendingCount * EMITTER_STRIDE, mote && !this.motesReady ? { ...e, shape: 'disc' } : e, count, this.cursor, this.seed++);
     this.bursts.push({ start: this.emitted, until: this.time + e.life * (1 + (e.lifeSpread ?? 0)) + 0.05 });
     this.emitted += count;
     this.cursor = this.emitted % this.capacity;
@@ -621,6 +694,16 @@ export class Particles {
   setWind(wind: readonly [number, number, number]) {
     packWind(this.washData, wind);
     this.washDirty = true;
+  }
+
+  /**
+   * Every particle gone, and every burst waiting: for a change of place, where the last one's smoke would hang in the
+   * new one. Nothing is written to the pool. The update and the draw cover the run from the oldest burst known of, so
+   * with none known of they cover nothing, and what is thrown next begins the run again past all that was there.
+   */
+  clear() {
+    this.bursts.length = 0;
+    this.pendingCount = 0;
   }
 
   /** How many bursts are waiting for the next frame. */
@@ -701,7 +784,36 @@ export class Particles {
       device.createRenderPipelineAsync(this.drawPipeline(samples, false)),
       device.createRenderPipelineAsync(this.drawPipeline(samples, true)),
     ]).then(([draw, sprite]) => { this.msaa = { draw, sprite }; });
-    return this.msaaBuild;
+    this.samples = samples;
+    return Promise.all([this.msaaBuild, this.buildMotes()]).then(() => undefined);
+  }
+
+  /**
+   * The motes' build, the first time a renderer asks, reading what `make`
+   * makes for it; a pipeline for each way the pool is drawn by now, and for
+   * each it comes to be drawn later. Until they are in, a mote is a disc.
+   */
+  askMotes(make: () => MoteSource): Promise<void> {
+    this.motes ??= { source: make(), pipes: new Map(), building: new Map() };
+    return this.buildMotes();
+  }
+
+  private get moteWays(): Way[] {
+    return ['plain', ...(this.msaaBuild ? ['msaa' as const] : []), ...(this.ownBuild ? ['own' as const] : [])];
+  }
+
+  private buildMotes(): Promise<void> {
+    const { motes } = this;
+    if (!motes) return Promise.resolve();
+    for (const way of this.moteWays)
+      if (!motes.building.has(way))
+        motes.building.set(way, this.ctx.device.createRenderPipelineAsync(this.motePipeline(way, way === 'msaa' ? this.samples : 1)).then((p) => { motes.pipes.set(way, p); }));
+    return Promise.all(motes.building.values()).then(() => undefined);
+  }
+
+  /** Whether the motes' build is in, for every way the pool is drawn. */
+  get motesReady(): boolean {
+    return this.motes !== null && this.moteWays.every((way) => this.motes!.pipes.has(way));
   }
 
   /**
@@ -720,7 +832,7 @@ export class Particles {
       const bind = device.createBindGroup({ label: 'particle fog', layout: this.fogLayout!, entries: [{ binding: 0, resource: { buffer: fog } }] });
       this.own = { draw, sprite, bind };
     });
-    return this.ownBuild;
+    return Promise.all([this.ownBuild, this.buildMotes()]).then(() => undefined);
   }
 
   /** Whether the fogged builds are in. */
@@ -733,25 +845,32 @@ export class Particles {
     if (!this.compiled) return;
     const msaa = samples > 1 ? this.msaa : null;
     if (samples > 1 && !msaa) return;
-    this.issue(pass, msaa ? msaa.draw : this.drawPipe, msaa ? msaa.sprite : this.spritePipe);
+    this.issue(pass, msaa ? 'msaa' : 'plain', msaa ? msaa.draw : this.drawPipe, msaa ? msaa.sprite : this.spritePipe);
   }
 
   /** The same quads through the fogged builds, into a pass over the frame the fog has already been laid on. Nothing before `ownFog` is in. */
   drawOwn(pass: GPURenderPassEncoder) {
     if (!this.compiled || !this.own) return;
     pass.setBindGroup(1, this.own.bind);
-    this.issue(pass, this.own.draw, this.own.sprite);
+    this.issue(pass, 'own', this.own.draw, this.own.sprite);
   }
 
   /** What there is to draw: the sprites, then the live run of the ring, in two pieces where it wraps the end. */
-  private issue(pass: GPURenderPassEncoder, draw: GPURenderPipeline, sprite: GPURenderPipeline) {
+  private issue(pass: GPURenderPassEncoder, way: Way, draw: GPURenderPipeline, sprite: GPURenderPipeline) {
     if (this.spriteCount) {
       pass.setPipeline(sprite);
       pass.setBindGroup(0, this.spriteBind);
       pass.draw(6, this.spriteCount);
     }
     if (!this.liveCount) return;
-    pass.setPipeline(draw);
+    if (this.wearing) {
+      // every particle through the motes' build from the first of them on, since they lie in one ring with the rest
+      const mote = this.motes!.pipes.get(way);
+      if (!mote) return;
+      pass.setPipeline(mote);
+      pass.setBindGroup(1, this.motes!.source.bind);
+      if (way === 'own') pass.setBindGroup(2, this.own!.bind);
+    } else pass.setPipeline(draw);
     pass.setBindGroup(0, this.drawBind);
     const first = Math.min(this.liveCount, this.capacity - this.liveStart);
     pass.draw(6, first, 0, this.liveStart);
@@ -765,5 +884,6 @@ export class Particles {
 
   dispose() {
     for (const b of [this.pool, this.emitterBuffer, this.washBuffer, this.frameBuffer, this.spriteBuffer]) b.destroy();
+    this.motes?.source.dispose();
   }
 }

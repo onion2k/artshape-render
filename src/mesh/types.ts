@@ -1,4 +1,14 @@
 import type { Vec3 } from '../geom/types';
+
+/**
+ * Floats a vertex in `Mesh.surface`: a tint (r, g, b, each 0 to 2, over the placement's colour), how open it is to the
+ * light (0 shut in a crease, 1 open), its wear (-1 grimed to 1 rubbed), how much of it is metal past what the group is
+ * (0 to 1), a factor on the roughness (0 to 2), and how much of the group's glow it gives (0 to 1).
+ */
+export const SURFACE_VERTEX = 8;
+/** A vertex nothing has been said of: the placement's own colour, open, unworn, the group's metal and roughness, and no share of a glow. */
+export const PLAIN_VERTEX = [1, 1, 1, 1, 0, 0, 1, 0] as const;
+
 export interface Mesh {
   positions: Float32Array;
   normals: Float32Array;
@@ -42,6 +52,12 @@ export interface Mesh {
    * it as attributes and draws a stroke along the chosen edges. Absent on everything else, which draws as it did.
    */
   paint?: Float32Array;
+  /**
+   * What the game path's surfaced build reads, `SURFACE_VERTEX` floats a vertex (`game/surface.ts` has them): a tint
+   * over the placement's colour, how open the vertex is to the light, its wear, its metal, a factor on its roughness
+   * and its share of the group's glow. Absent, every vertex is plain.
+   */
+  surface?: Float32Array;
 }
 
 /**
@@ -283,6 +299,8 @@ export function mergeMeshes(meshes: Mesh[]): Mesh {
   // each piece keeps its own engraving coordinates; a piece without any gets
   // them derived, so the whole is engravable if any part of it is
   const engrave = meshes.some((m) => m.engrave) ? new Float32Array(verts * 2) : undefined;
+  // and its own surface; a piece without any is plain
+  const surface = meshes.some((m) => m.surface) ? new Float32Array(verts * SURFACE_VERTEX) : undefined;
 
   let vo = 0, io = 0;
   for (const m of meshes) {
@@ -292,6 +310,10 @@ export function mergeMeshes(meshes: Mesh[]): Mesh {
     if (enamel && m.enamel) enamel.set(m.enamel, vo);
     if (cap && m.cap) cap.set(m.cap, vo);
     if (engrave) engrave.set(engraveCoords(m), vo * 2);
+    if (surface) {
+      if (m.surface) surface.set(m.surface, vo * SURFACE_VERTEX);
+      else for (let v = vo; v < vo + m.positions.length / 3; v++) surface.set(PLAIN_VERTEX, v * SURFACE_VERTEX);
+    }
     for (let i = 0; i < m.indices.length; i++) indices[io + i] = m.indices[i] + vo;
     vo += m.positions.length / 3;
     io += m.indices.length;
@@ -300,6 +322,7 @@ export function mergeMeshes(meshes: Mesh[]): Mesh {
   if (enamel) out.enamel = enamel;
   if (cap) out.cap = cap;
   if (engrave) out.engrave = engrave;
+  if (surface) out.surface = surface;
   // one closed surface's period survives a merge only if every piece shares it
   const period = meshes[0]?.engravePeriod;
   if (period && meshes.every((m) => m.engravePeriod === period)) out.engravePeriod = period;

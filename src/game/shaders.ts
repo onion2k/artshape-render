@@ -24,6 +24,7 @@
 import { FOG_PHASE_WGSL, FOG_STRUCT_WGSL } from './fog';
 import { FLOW_SPLICES, FLOW_WGSL, spliced } from './flow';
 import { TEXTURE_SPLICES } from './texture';
+import { SURFACE_MATERIAL_WGSL, SURFACE_SPLICES } from './surface';
 import { PAINT_UNIFORM_WGSL, PAINT_WGSL } from './paint';
 import { CARD_COVERAGE_SPLICES, CARD_SPLICES, DEPTH_CUT_SPLICES } from './cards';
 import { CLEAR_FRAGMENT, CLEAR_STRUCT_SPLICE, CLEAR_VERTEX_SPLICES } from './clear';
@@ -31,7 +32,7 @@ import { SOFT_TONE_WGSL, TOON_MID, TOON_RAMP_WGSL, TOON_SHADE, TOON_SUN } from '
 import { DITHER_WGSL } from './dither';
 import { FOCUS_WGSL } from './focus';
 import { GRASS_HASH_WGSL, GROUND_NOISE_WGSL } from './grass';
-import { SWAY_BINDINGS_WGSL, SWAY_SPLICES, SWAY_WGSL } from './sway';
+import { SWAY_BINDINGS_THIRD_WGSL, SWAY_BINDINGS_WGSL, SWAY_SPLICES, SWAY_WGSL } from './sway';
 
 /** What a permutation of the scene shader may leave out. */
 export interface SceneVariant {
@@ -129,6 +130,14 @@ export interface SceneVariant {
    * in, not up front.
    */
   swaying?: boolean;
+  /**
+   * Whether the build is for a made surface: metal told from paint, a coat, wear and a relief, read from the mesh's own
+   * vertices and a second bind group (see `surface.ts`). Physically based only, never patterned, and not also a
+   * flowing, textured, carded or painted build; it may sway, the wind then in a third bind group. The only one with any
+   * of it, so every other build is the text it was, to the byte. Compiled when a surfaced group is first handed in, not
+   * up front, and the half that sways when one that sways is.
+   */
+  surfaced?: boolean;
 }
 
 /** How many spotlights may carry a shadow map at once. */
@@ -880,7 +889,7 @@ export function sceneSource(variant: SceneVariant = {}): string {
  * vertex stage that fills in a `VsOut` is lit as a group is, in the same
  * build. `sceneSource` is this with a group's own.
  */
-export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false, swaying = false }: SceneVariant = {}): string {
+export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false, swaying = false, surfaced = false }: SceneVariant = {}): string {
   let head = SCENE_HEAD, stage = vertex, material = SCENE_MATERIAL, fragment = SCENE_FRAGMENT;
   let flow = '';
   if (flowing) {
@@ -936,8 +945,21 @@ export function sceneWith(vertex: string, { cullLights = true, points = true, sh
     if (flowing || textured || carded || painted) throw new Error('the swaying build cannot also be the flowing, textured, carded or painted build: each is a build of its own and none is needed with sway');
     if (!vertex.includes(SWAY_SPLICES.scene.from)) throw new Error('the swaying build needs the group\'s own vertex stage, which puts the placement into the world for it to move');
     stage = spliced(stage, SWAY_SPLICES.scene.from, SWAY_SPLICES.scene.to, 'swaying');
-    material += GRASS_HASH_WGSL + GROUND_NOISE_WGSL + SWAY_WGSL + SWAY_BINDINGS_WGSL;
+    material += GRASS_HASH_WGSL + GROUND_NOISE_WGSL + SWAY_WGSL + (surfaced ? SWAY_BINDINGS_THIRD_WGSL : SWAY_BINDINGS_WGSL);
     flow += 'const SWAYING: bool = true;\n';
+  }
+  if (surfaced) {
+    // the surfaced build is the plain build, or the swaying one, with the surface's pieces put in, each where the scene shader would have used its one colour
+    if (toon) throw new Error('the surfaced build is a physically based build: a toon look draws a surfaced group plain');
+    if (patterned || flowing || textured || carded || painted) throw new Error('the surfaced build cannot also be the patterned, flowing, textured, carded or painted build: it takes the vertex locations and varyings they use');
+    if (!vertex.includes(SURFACE_SPLICES.input.from)) throw new Error('the surfaced build needs the group\'s own vertex stage, which has the mesh\'s surface to give it');
+    const k = SURFACE_SPLICES;
+    const put = (text: string, ...ats: { from: string; to: string }[]) => ats.reduce((t, a) => spliced(t, a.from, a.to, 'surfaced'), text);
+    head = put(head, k.bindings, k.struct);
+    stage = put(stage, k.input, k.vertex);
+    material += SURFACE_MATERIAL_WGSL;
+    fragment = put(fragment, k.normal, k.rough, k.albedo, k.sun, k.round, k.gather, k.points, k.shut, k.sky, k.glow);
+    flow += 'const SURFACED: bool = true;\n';
   }
   if (mirrored) {
     fragment = clipped(fragment);

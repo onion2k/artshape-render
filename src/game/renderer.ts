@@ -27,9 +27,11 @@ import { bufferFrom, emptyBuffer, shader, type Gpu } from '../gpu/context';
 import { Camera } from '../gpu/camera';
 import type { Mesh as PartMesh } from '../mesh/types';
 import { LIGHT_STRIDE, type LightPool } from './lights';
+import { gridLights, lightGridLength } from './lightgrid';
 import { SKY_FLOATS, SKY_WGSL, packSky, type Sky } from './sky';
 import { sunShadowFitted, sunShadowMatrix, spotShadowMatrix, type Box, type SunFit } from './shadows';
 import { Particles, type Emit } from './particles';
+import { isMote, moteSource } from './motes';
 import { WASH_EPSILON_MM, type Wash } from './wash';
 import {
   BLUR_WGSL, BRIGHT_WGSL, COMPOSITE_WGSL, DEPTH_CUT_WGSL, DEPTH_SWAY_WGSL, DEPTH_WGSL, EFFECT_WGSL, FOG_BLEND_WGSL, FOG_MSAA_WGSL, FOG_WGSL, FXAA_WGSL, SPOT_SHADOWS, clearSource, depthResolveSource, sceneSource,
@@ -47,6 +49,7 @@ import { CLEAR_FRAME_FLOATS, RING_FLOATS, RING_SLOTS, clearDepthSource, packRing
 import { GRAVITY_MM } from './waves';
 import { checkShoreField, packShoreField, type ShoreField } from './shore';
 import { invertInto } from '../geom/transform';
+import { SURFACE_FLOATS, SURFACE_VERTEX_BYTES, checkRelief, checkSurface, packSurface, packSurfaceVertices, type GroupSurface, type Relief } from './surface';
 import { TEXTURE_STRIDE, checkLayers, mipLevels, usesTexture } from './texture';
 import { GROUND_FORMAT, MipBlitter } from './mips';
 import { CARD_CUT, CARD_STRIDE, cardLevels, checkCards } from './cards';
@@ -182,6 +185,17 @@ export interface GameGroup {
    * shadow to a box grows it by `swayReach`. See `sway.ts`.
    */
   sway?: GroupSway;
+  /**
+   * Makes the group a made surface: metal told from paint, a clear coat, edges worn through, a glow and a relief from
+   * three sides (see `surface.ts`), with what differs over the mesh on its own vertices (`Mesh.surface`). Drawn through
+   * a build compiled when the first is handed in (`prepare()` says when it is in, and until then, and in a toon look,
+   * it is drawn plain from its albedo and roughness). It may have `materials` or an `albedo`, and nothing else that is
+   * a build of its own: with patterns, a `texture`, a `card` or `paint` it is refused. With `sway` it bends as any
+   * other group does, through eight builds more, compiled when the first that sways is handed in and drawn still until
+   * they are in; in a toon look it stands still, being drawn plain there. The reliefs are the renderer's, set by
+   * `setRelief`.
+   */
+  surface?: GroupSurface;
   /**
    * Whether the group is drawn into the sun's and the spots' shadow maps. True, the default, is as it has always been.
    * False leaves it out of every map, so it casts no shadow, and costs nothing there: it is for scenery too far from
@@ -639,6 +653,8 @@ export interface GameEconomy extends SceneVariant {
    * down the ladder thins the field and never reshuffles it. Left out, all.
    */
   grass?: number;
+  /** Whether surfaced groups wear their reliefs. Off, they are smooth and none is read. Left out, on. */
+  relief?: boolean;
   /** Whether the grass bends in the wind. Off, it stands at its lean at rest, and a press still shows. Left out, on. */
   wind?: boolean;
   /**
@@ -801,6 +817,23 @@ for (const patterned of [false, true])
       for (const points of [true, false])
         for (const cullLights of [true, false]) SWAY_VARIANTS.push({ cullLights, points, shadows, patterned, swaying: true, toon });
 
+/** The builds of the scene shader for a made surface: every rung of the ladder, physically based and unpatterned. Not made up front, and those that sway as well not until one does. */
+const SURFACED_VARIANTS: SceneVariant[] = [], SURFACED_SWAY_VARIANTS: SceneVariant[] = [];
+for (const shadows of [true, false])
+  for (const points of [true, false])
+    for (const cullLights of [true, false]) {
+      SURFACED_VARIANTS.push({ cullLights, points, shadows, surfaced: true });
+      SURFACED_SWAY_VARIANTS.push({ cullLights, points, shadows, surfaced: true, swaying: true });
+    }
+/** A mesh's own surface, packed to twelve bytes a vertex, at locations the scene's other layouts leave free but the painted build's, and no group is both. */
+const SURFACE_LAYOUT: GPUVertexBufferLayout = {
+  arrayStride: SURFACE_VERTEX_BYTES, stepMode: 'vertex',
+  attributes: [
+    { shaderLocation: 3, offset: 0, format: 'unorm16x4' as GPUVertexFormat },
+    { shaderLocation: 12, offset: 8, format: 'unorm8x4' as GPUVertexFormat },
+  ],
+};
+
 /** Every build of the scene shader, each with and without patterns and toon shading. */
 const SCENE_VARIANTS: SceneVariant[] = [];
 for (const toon of [false, true]) {
@@ -843,6 +876,8 @@ interface Uploaded {
   sway: GPUBuffer | null;
   /** The second bind group a swaying group is drawn with: the renderer's wind and clock, and its own numbers. */
   swayBind: GPUBindGroup | null;
+  /** A surfaced group's vertices' own surface, its uniform and the bind group that holds it with the reliefs; none for any other. */
+  surface: { vertices: GPUBuffer; uniform: GPUBuffer; bind: GPUBindGroup } | null;
   /** Whether the group is clear water, drawn in the clear pass and in no opaque pass, shadow map or occlusion. */
   clear: boolean;
   /** Whether the group is drawn into the shadow maps; false is the game's opting it out. */
@@ -917,6 +952,17 @@ export class GameRenderer {
   /** The knobs as last written, and the scratch the look's are packed into to be compared with them: no allocation a frame. */
   private readonly paintWritten = new Float32Array(PAINT_SETS * PAINT_SET_FLOATS);
   private readonly paintScratch = new Float32Array(PAINT_SETS * PAINT_SET_FLOATS);
+  /** The surfaced builds and their second bind group, made with the first surfaced group; the reliefs a game set, and the flat texel in their place while there are none. */
+  private surfaceBuild: Promise<void> | null = null;
+  /** The surfaced builds that sway, whose third bind group is the swaying builds' second, and their layout. */
+  private surfaceSwayBuild: Promise<void> | null = null;
+  private surfaceSwayPipelineLayout: GPUPipelineLayout | null = null;
+  private surfaceLayout: GPUBindGroupLayout | null = null;
+  private surfacePipelineLayout: GPUPipelineLayout | null = null;
+  private surfaceRungs: GPUBuffer | null = null;
+  private surfaceReliefOn = -1;
+  private reliefTexture: GPUTexture | null = null;
+  private reliefSampler: GPUSampler | null = null;
   private fxaaBuild: Promise<void> | null = null;
   private msaaCompiled = false;
   private fxaaCompiled = false;
@@ -1160,6 +1206,8 @@ export class GameRenderer {
   /** The spotlights being shadowed this frame: what to render each layer from. */
   private spots: { position: [number, number, number]; direction: [number, number, number]; outer: number; reach: number; colour: [number, number, number]; cosInner: number; cosOuter: number }[] = [];
   private lightScratch = new Float32Array(0);
+  /** Which lights reach where, for the made surface: on the GPU, and the words of it here, which are also read as floats. */
+  private lightGrid: { buffer: GPUBuffer; words: Uint32Array<ArrayBuffer>; floats: Float32Array } | null = null;
   private keptColour: GPUTexture | null = null;
   private keptDepth: GPUTexture | null = null;
   private width = 0;
@@ -1459,14 +1507,14 @@ export class GameRenderer {
   }
 
   private static key(v: SceneVariant, samples = 1) {
-    return `${v.cullLights === false ? 'naive' : 'culled'}-${v.points === false ? 'sun' : 'points'}-${v.shadows === false ? 'flat' : 'shadowed'}${v.patterned ? '-patterned' : ''}${v.flowing ? '-flowing' : ''}${v.textured ? '-textured' : ''}${v.carded ? '-carded' : ''}${v.painted ? '-painted' : ''}${v.swaying ? '-swaying' : ''}${v.mirrored ? '-mirrored' : ''}${v.toon ? '-toon' : ''}${samples > 1 ? `-x${samples}` : ''}`;
+    return `${v.cullLights === false ? 'naive' : 'culled'}-${v.points === false ? 'sun' : 'points'}-${v.shadows === false ? 'flat' : 'shadowed'}${v.patterned ? '-patterned' : ''}${v.flowing ? '-flowing' : ''}${v.textured ? '-textured' : ''}${v.carded ? '-carded' : ''}${v.painted ? '-painted' : ''}${v.swaying ? '-swaying' : ''}${v.surfaced ? '-surfaced' : ''}${v.mirrored ? '-mirrored' : ''}${v.toon ? '-toon' : ''}${samples > 1 ? `-x${samples}` : ''}`;
   }
 
   /** A build of the scene shader as a pipeline, at one sample a pixel or several. */
   private sceneDescriptor(v: SceneVariant, module: GPUShaderModule, samples: number): GPURenderPipelineDescriptor {
     return {
       label: `game scene ${GameRenderer.key(v, samples)}`,
-      layout: v.painted ? this.paintPipelineLayout! : v.swaying ? this.swayPipelineLayout! : this.sceneLayoutPipeline,
+      layout: v.painted ? this.paintPipelineLayout! : v.swaying && v.surfaced ? this.surfaceSwayPipelineLayout! : v.swaying ? this.swayPipelineLayout! : v.surfaced ? this.surfacePipelineLayout! : this.sceneLayoutPipeline,
       vertex: {
         module, entryPoint: 'vsMain',
         buffers: [
@@ -1478,6 +1526,7 @@ export class GameRenderer {
           ...(v.textured ? [TEXTURE_LAYOUT] : []),
           ...(v.carded ? [UV_LAYOUT, CARD_LAYOUT] : []),
           ...(v.painted ? [PAINT_LAYOUT] : []),
+          ...(v.surfaced ? [SURFACE_LAYOUT] : []),
         ],
       },
       fragment: { module, entryPoint: 'fsMain', targets: [{ format: HDR }] },
@@ -1541,6 +1590,9 @@ export class GameRenderer {
     await this.swayBuilds[0];
     await this.swayBuilds[1];
     await this.swayDepthBuild;
+    await this.surfaceBuild;
+    await this.surfaceSwayBuild;
+    await this.moteBuild;
     this.askOwnFog();
     await this.ownBuild;
     this.askSky();
@@ -2008,9 +2060,10 @@ export class GameRenderer {
    * Starts the swaying builds a group needs, once, the first time a group that sways is handed in: the scene shader's
    * (the plain half, or the patterned, whichever the group needs), at one sample a pixel and at four if four have been
    * asked for, and the two depth pipelines. The second bind group is made here and not before, so a game that sways
-   * nothing has no buffer for it and its pipeline layouts are what they were.
+   * nothing has no buffer for it and its pipeline layouts are what they were. A made surface that sways is drawn through
+   * builds of its own, so for one that is all that is made here (`askSurface` first, whose layout they share).
    */
-  private askSway(patterned: boolean) {
+  private askSway(patterned: boolean, surfaced = false) {
     const { device } = this.ctx;
     if (!this.swayLayout) {
       this.swayLayout = device.createBindGroupLayout({
@@ -2026,6 +2079,11 @@ export class GameRenderer {
       // written once here, so the first frame has a wind whatever the game does; `writeSway` keeps it after it
       this.writeSway();
       this.swayDepthBuild = this.compileSwayDepth();
+    }
+    if (surfaced) {
+      this.surfaceSwayPipelineLayout ??= device.createPipelineLayout({ bindGroupLayouts: [this.sceneLayout, this.surfaceLayout!, this.swayLayout] });
+      this.surfaceSwayBuild ??= this.compileSurface(SURFACED_SWAY_VARIANTS);
+      return;
     }
     const half = patterned ? 1 : 0;
     this.swayBuilds[half] ??= this.compileSway(patterned);
@@ -2083,6 +2141,117 @@ export class GameRenderer {
    */
   private get swayLive(): boolean {
     return this.swayWindBuffer !== null && this.economy.wind !== false && this.wind.strength > 0;
+  }
+
+  /** Whether this group is bent, where the wind is live: a made surface in a toon look is drawn plain and still, and so are its shadows. */
+  private bends(g: Uploaded): boolean {
+    return g.swaying && !(g.surface && this.look.shading === 'toon');
+  }
+
+  /** Starts the surfaced builds, once, the first time a surfaced group is handed in, and makes what their second bind group holds. */
+  private askSurface() {
+    if (this.surfaceBuild) return;
+    const { device } = this.ctx;
+    const F = GPUShaderStage.FRAGMENT;
+    this.surfaceLayout = device.createBindGroupLayout({
+      label: 'game surface',
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { viewDimension: '2d-array' } },
+        { binding: 2, visibility: F, sampler: {} },
+        { binding: 3, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 4, visibility: F, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+    this.surfacePipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.sceneLayout, this.surfaceLayout] });
+    this.surfaceRungs = device.createBuffer({ label: 'game surface rungs', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.reliefSampler = device.createSampler({ label: 'relief', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+    this.writeSurfaceRungs();
+    this.askLightGrid();
+    this.surfaceBuild = this.compileSurface(SURFACED_VARIANTS);
+  }
+
+  /** The grid of the lights, made when the first thing that reads one is asked for: a made surface, or a mote. */
+  private askLightGrid(): GPUBuffer {
+    if (!this.lightGrid) {
+      const words = new Uint32Array(lightGridLength(this.lightCapacity));
+      this.lightGrid = { buffer: this.ctx.device.createBuffer({ label: 'game light grid', size: words.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }), words, floats: new Float32Array(words.buffer) };
+      // the lights may have been set before there was anything to read a grid of them
+      this.writeLightGrid();
+    }
+    return this.lightGrid.buffer;
+  }
+
+  /**
+   * Starts the motes' build (`Emit.shape`), once: the first `emit` of one does it, and a game that wants its first
+   * burst drawn right asks at boot and awaits `prepare`. Nothing is compiled for them before.
+   */
+  askMotes() {
+    this.moteBuild ??= this.particles.askMotes(() => moteSource(this.ctx, this.frameBuffer, this.lightBuffer, this.askLightGrid()));
+  }
+  private moteBuild: Promise<void> | null = null;
+
+  private compileSurface(variants: SceneVariant[]): Promise<void> {
+    const { device } = this.ctx;
+    const four = this.msaaBuild !== null;
+    const waits: Promise<unknown>[] = [];
+    for (const v of variants) {
+      const key = GameRenderer.key(v);
+      const module = shader(device, sceneSource(v), `game scene ${key}`);
+      this.sceneModules.set(key, module);
+      waits.push(device.createRenderPipelineAsync(this.sceneDescriptor(v, module, 1)).then((p) => { this.scenePipelines.set(key, p); }));
+      if (four) waits.push(device.createRenderPipelineAsync(this.sceneDescriptor(v, module, SAMPLES)).then((p) => { this.scenePipelines.set(GameRenderer.key(v, SAMPLES), p); }));
+    }
+    // a kept frame baked before the builds were in drew the surfaced groups plain
+    return Promise.all(waits).then(() => { this.keptStale = true; this.keptStaleMsaa = true; });
+  }
+
+  /** Whether reliefs are read at all: the ladder's to say, and none are while none are set. Written when it changes, which a kept frame has to be drawn again for. */
+  private writeSurfaceRungs() {
+    const on = this.economy.relief === false || !this.reliefTexture ? 0 : 1;
+    if (!this.surfaceRungs || on === this.surfaceReliefOn) return;
+    this.surfaceReliefOn = on;
+    this.keptStale = true;
+    this.keptStaleMsaa = true;
+    this.ctx.device.queue.writeBuffer(this.surfaceRungs, 0, new Float32Array([on, 0, 0, 0]));
+  }
+
+  private surfaceBind(uniform: GPUBuffer): GPUBindGroup {
+    return this.ctx.device.createBindGroup({
+      label: 'surface', layout: this.surfaceLayout!,
+      entries: [
+        { binding: 0, resource: { buffer: uniform } },
+        { binding: 1, resource: (this.reliefTexture ?? this.noTexture).createView({ dimension: '2d-array' }) },
+        { binding: 2, resource: this.reliefSampler! },
+        { binding: 3, resource: { buffer: this.surfaceRungs! } },
+        { binding: 4, resource: { buffer: this.lightGrid!.buffer } },
+      ],
+    });
+  }
+
+  /**
+   * Sets the reliefs surfaced groups wear (`GroupSurface.relief`, counted from one): square, all one size, a power of
+   * two and at most 1024 across, sixteen at the most, or else refused by name. Their mips are drawn here, which flattens
+   * a far one to nothing. `null` takes them away, and every surface is smooth. Nothing is compiled but the mips' own pass, the first time.
+   */
+  setRelief(layers: Relief[] | null) {
+    const { device } = this.ctx;
+    const old = this.reliefTexture;
+    this.reliefTexture = null;
+    if (layers) {
+      const side = checkRelief(layers), levels = mipLevels(side);
+      const texture = device.createTexture({
+        label: 'relief', size: [side, side, layers.length], mipLevelCount: levels, format: GROUND_FORMAT,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      layers.forEach((l, layer) => device.queue.writeTexture({ texture, origin: [0, 0, layer] }, l.data, { bytesPerRow: side * 4 }, [side, side, 1]));
+      (this.mipBlitter ??= new MipBlitter(device)).generate(texture, layers.length, levels);
+      this.reliefTexture = texture;
+    }
+    for (const groups of [this.staticGroups, this.dynamicGroups]) for (const g of groups) if (g.surface) g.surface.bind = this.surfaceBind(g.surface.uniform);
+    this.keptStale = true;
+    this.keptStaleMsaa = true;
+    old?.destroy();
   }
 
   /** Starts the carded builds, once, the first time a card group is handed in; as `askTexture` does the textured ones. */
@@ -2173,7 +2342,7 @@ export class GameRenderer {
   private async compileMsaa() {
     const { device } = this.ctx;
     // the flowing builds too, if a group has asked for them: their modules are made as soon as it does
-    const variants = [...SCENE_VARIANTS, ...(this.flowBuild ? FLOW_VARIANTS : []), ...(this.textureBuild ? TEXTURED_VARIANTS : []), ...(this.cardBuild ? CARDED_VARIANTS : []), ...(this.paintBuild ? PAINTED_VARIANTS : []), ...SWAY_VARIANTS.filter((v) => this.swayBuilds[v.patterned ? 1 : 0])];
+    const variants = [...SCENE_VARIANTS, ...(this.flowBuild ? FLOW_VARIANTS : []), ...(this.textureBuild ? TEXTURED_VARIANTS : []), ...(this.cardBuild ? CARDED_VARIANTS : []), ...(this.paintBuild ? PAINTED_VARIANTS : []), ...SWAY_VARIANTS.filter((v) => this.swayBuilds[v.patterned ? 1 : 0]), ...(this.surfaceBuild ? SURFACED_VARIANTS : []), ...(this.surfaceSwayBuild ? SURFACED_SWAY_VARIANTS : [])];
     const waits: Promise<unknown>[] = variants.map((v) => v.carded ? this.cardMsaa(v) :
       device.createRenderPipelineAsync(this.sceneDescriptor(v, this.sceneModules.get(GameRenderer.key(v))!, SAMPLES))
         .then((p) => { this.scenePipelines.set(GameRenderer.key(v, SAMPLES), p); }));
@@ -2523,12 +2692,14 @@ export class GameRenderer {
         device.queue.writeBuffer(card, 0, out);
         this.askCards();
       }
+      if (g.surface && (g.patterns || textured || carded || g.mesh.paint)) throw new Error('a group cannot have a surface and also patterns, a ground texture, a card or paint: each is a build of its own');
       // a strength of nought is no sway: the group is drawn as one that never asked, and nothing is made for it
       const swaying = !!g.sway && g.sway.strength > 0;
       let sway: GPUBuffer | null = null,
         swayBind: GPUBindGroup | null = null;
       if (swaying) {
-        this.askSway(!!g.patterns);
+        if (g.surface) this.askSurface();
+        this.askSway(!!g.patterns, !!g.surface);
         const out = new Float32Array(SWAY_GROUP_FLOATS);
         packSwayGroup(out, g.sway!);
         sway = device.createBuffer({ label: 'sway', size: SWAY_GROUP_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -2537,6 +2708,17 @@ export class GameRenderer {
           label: 'sway', layout: this.swayLayout!,
           entries: [{ binding: 0, resource: { buffer: this.swayWindBuffer! } }, { binding: 1, resource: { buffer: sway } }],
         });
+      }
+      let surface: Uploaded['surface'] = null;
+      if (g.surface) {
+        checkSurface(g.surface);
+        this.askSurface();
+        const uniform = device.createBuffer({ label: 'surface', size: SURFACE_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(uniform, 0, packSurface(new Float32Array(SURFACE_FLOATS), g.surface) as Float32Array<ArrayBuffer>);
+        const packed = packSurfaceVertices(g.mesh.surface, g.mesh.positions.length / 3);
+        const vertices = device.createBuffer({ label: 'surface vertices', size: Math.max(SURFACE_VERTEX_BYTES, packed.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(vertices, 0, packed);
+        surface = { vertices, uniform, bind: this.surfaceBind(uniform) };
       }
       return {
         position: bufferFrom(device, g.mesh.positions, GPUBufferUsage.VERTEX, 'positions'),
@@ -2556,6 +2738,7 @@ export class GameRenderer {
         swaying,
         sway,
         swayBind,
+        surface,
         clear,
         casts: g.shadow !== false,
         occludes: g.occlusion !== false,
@@ -2589,7 +2772,7 @@ export class GameRenderer {
   private static release(groups: Uploaded[]) {
     for (const g of groups) {
       g.position.destroy(); g.normal.destroy(); g.index.destroy();
-      g.instance.destroy(); g.material.destroy(); g.pattern.destroy(); g.texture?.destroy(); g.paint?.destroy(); g.uv?.destroy(); g.card?.destroy(); g.sway?.destroy();
+      g.instance.destroy(); g.material.destroy(); g.pattern.destroy(); g.texture?.destroy(); g.paint?.destroy(); g.uv?.destroy(); g.card?.destroy(); g.sway?.destroy(); g.surface?.vertices.destroy(); g.surface?.uniform.destroy();
     }
   }
 
@@ -2689,6 +2872,14 @@ export class GameRenderer {
       });
     }
     this.ctx.device.queue.writeBuffer(this.lightBuffer, 0, d, 0, n);
+    this.writeLightGrid();
+  }
+
+  /** The grid of the lights as they stand, where there is something to read it. */
+  private writeLightGrid() {
+    const g = this.lightGrid;
+    if (!g || !this.lightCount) return;
+    this.ctx.device.queue.writeBuffer(g.buffer, 0, g.words, 0, gridLights(this.lightScratch, this.lightCount, g.words, g.floats));
   }
 
   /**
@@ -2763,7 +2954,7 @@ export class GameRenderer {
         // and a group the game has opted out casts none, as distant scenery has no shadow to be seen
         if (!g.count || g.clear || !g.casts) continue;
         const carded = g.carded && !!cut;
-        const swayed = g.swaying && !!sway;
+        const swayed = !!sway && this.bends(g);
         const want = swayed ? sway! : carded ? this.cutDepthPipeline! : this.depthPipeline;
         if (want !== on) {
           rp.setPipeline(want);
@@ -2836,8 +3027,12 @@ export class GameRenderer {
     return this.clearRingCount === Math.max(0, Math.floor(count));
   }
 
+  /** Every particle gone at once, and every burst asked for since the last frame: for a cut to another place. */
+  clearParticles() { this.particles.clear(); }
+
   /** A burst of particles this frame: smoke, spray, sparks. See `particles.ts`. */
   emit(e: Emit): boolean {
+    if (isMote(e.shape)) this.askMotes();
     return this.particles.emit(e);
   }
 
@@ -2985,6 +3180,7 @@ export class GameRenderer {
     this.ctx.device.queue.writeBuffer(this.frameBuffer, 0, f);
     this.writePaint();
     this.writeSway();
+    this.writeSurfaceRungs();
   }
 
   private get occlusionOn(): boolean {
@@ -2996,8 +3192,8 @@ export class GameRenderer {
     return { r, g, b, a: 1 };
   }
 
-  private scenePipeline(patterned: boolean, samples: number, flowing = false, textured = false, carded = false, painted = false, swaying = false) {
-    return this.scenePipelines.get(GameRenderer.key({ ...this.economy, patterned, flowing, textured, carded, painted, swaying, toon: this.look.shading === 'toon' }, samples));
+  private scenePipeline(patterned: boolean, samples: number, flowing = false, textured = false, carded = false, painted = false, swaying = false, surfaced = false) {
+    return this.scenePipelines.get(GameRenderer.key({ ...this.economy, patterned, flowing, textured, carded, painted, swaying, surfaced, toon: this.look.shading === 'toon' }, samples));
   }
 
   /**
@@ -3019,6 +3215,9 @@ export class GameRenderer {
     // swaying builds, while the wind blows and until they are in: a group that sways is otherwise drawn as one that does not
     const swayPlain = this.swayLive ? this.scenePipeline(false, samples, false, false, false, false, true) : undefined;
     const swayPatterned = this.swayLive ? this.scenePipeline(true, samples, false, false, false, false, true) : undefined;
+    // surfaced builds are physically based only, so in a toon look there are none and a surfaced group is drawn plain
+    const surfaced = this.surfaceBuild ? this.scenePipeline(false, samples, false, false, false, false, false, true) : undefined;
+    const surfacedSway = this.surfaceSwayBuild && this.swayLive ? this.scenePipeline(false, samples, false, false, false, false, true, true) : undefined;
     pass.setBindGroup(0, this.sceneBind);
     // the pipeline set only where it changes, which for a game's groups, the patterned few among the plain, is rarely
     let on: GPURenderPipeline | null = null;
@@ -3026,11 +3225,12 @@ export class GameRenderer {
       if (!g.count || g.clear) continue;
       // what flows, and what sways, moves by itself: a kept frame does not hold it
       if (only && (g.flowing || g.swaying) !== (only === 'flowing')) continue;
-      const swayWant = g.swaying ? (g.patterned ? swayPatterned : swayPlain) : undefined;
+      const swayWant = g.swaying && !g.surface ? (g.patterned ? swayPatterned : swayPlain) : undefined;
       // a textured group is drawn plain, or as its speckle, until its build is in
       // and a card group is drawn as a square, uncut, until its build is in
       const paintedWant = g.paint ? (g.patterned ? paintedPatterned : paintedPlain) : undefined;
-      const want = swayWant ?? paintedWant ?? (g.flowing ? flowing : g.textured && textured ? textured : g.carded && carded ? carded : g.patterned ? patterned : plain);
+      const surfacedWant = g.surface ? ((g.swaying ? surfacedSway : undefined) ?? surfaced) : undefined;
+      const want = surfacedWant ?? swayWant ?? paintedWant ?? (g.flowing ? flowing : g.textured && textured ? textured : g.carded && carded ? carded : g.patterned ? patterned : plain);
       if (want !== on) {
         pass.setPipeline(want);
         if (paintedWant) pass.setBindGroup(1, this.paintBind!);
@@ -3038,7 +3238,9 @@ export class GameRenderer {
       }
       // each swaying group has numbers of its own
       if (swayWant) pass.setBindGroup(1, g.swayBind!);
-      this.drawGroup(pass, g, paintedWant ? 'painted' : want === textured ? 'textured' : want === carded ? 'carded' : null, planes);
+      if (surfacedWant) pass.setBindGroup(1, g.surface!.bind);
+      if (surfacedWant && surfacedWant === surfacedSway) pass.setBindGroup(2, g.swayBind!);
+      this.drawGroup(pass, g, surfacedWant ? 'surfaced' : paintedWant ? 'painted' : want === textured ? 'textured' : want === carded ? 'carded' : null, planes);
     }
   }
 
@@ -3061,13 +3263,14 @@ export class GameRenderer {
   }
 
   /** One group's buffers and its draw, for the build `extra` names (the buffers it reads past the pattern's), shared by the scene pass and the mirror's. */
-  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'textured' | 'carded' | null, planes: Float32Array | null) {
+  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'textured' | 'carded' | 'surfaced' | null, planes: Float32Array | null) {
     pass.setVertexBuffer(0, g.position);
     pass.setVertexBuffer(1, g.normal);
     pass.setVertexBuffer(2, g.instance);
     pass.setVertexBuffer(3, g.material);
     pass.setVertexBuffer(4, g.pattern);
     if (extra === 'painted') pass.setVertexBuffer(5, g.paint!);
+    else if (extra === 'surfaced') pass.setVertexBuffer(5, g.surface!.vertices);
     else if (extra === 'textured') pass.setVertexBuffer(5, g.texture!);
     else if (extra === 'carded') {
       pass.setVertexBuffer(5, g.uv!);
@@ -3271,7 +3474,7 @@ export class GameRenderer {
         // nor does a group the game has opted out, whose contact shade is too small to be seen
         if (!g.count || g.clear || !g.occludes) continue;
         const carded = g.carded && !!this.cutOcclusionPipeline && !!this.cutOcclusionBind;
-        const swayed = g.swaying && !!sway;
+        const swayed = !!sway && this.bends(g);
         const want = swayed ? sway! : carded ? this.cutOcclusionPipeline! : this.occlusionDepthPipeline;
         if (want !== on) {
           prepass.setPipeline(want);
@@ -3619,6 +3822,9 @@ export class GameRenderer {
     this.clearBuffer?.destroy();
     this.paintBuffer?.destroy();
     this.swayWindBuffer?.destroy();
+    this.surfaceRungs?.destroy();
+    this.lightGrid?.buffer.destroy();
+    this.reliefTexture?.destroy();
     this.opaque?.destroy();
     this.opaqueDepth?.destroy();
     this.shoreTexture?.destroy();

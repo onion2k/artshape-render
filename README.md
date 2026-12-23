@@ -44,6 +44,10 @@ would cost them something for nothing.
   placements lean along the wind the grass bends in, foot still and crown
   most, each at the phase of the gust where it stands, shadow and contact
   shade bending with it; a game that asks for none of it draws what it did.
+- **Things made of something, from 0.55.0** — a group's `surface` tells metal
+  from paint and paint from rock, with a clear coat, edges worn through to
+  what is under them, a glow, and a relief laid on from three sides so that no
+  mesh is unwrapped for it; a game that asks for none of it draws what it did.
 - **A big static group drawn only where it is seen, from 0.51.0** — a group's
   `spans` cuts it into parts with a box each, and each pass draws the parts its
   own view takes in; the picture is the one it was.
@@ -177,7 +181,9 @@ What the measurements settled, so nobody has to re-argue it:
 
 - **Forward, not deferred.** A plain loop carries three to five hundred
   point lights before it wants tiles or clusters — 0.018 ms a light at
-  1080p — which is more than an arena needs.
+  1080p — which is more than an arena needs. A group with a `surface`, whose
+  sum for each light is a longer one, asks only after the lights that a grid
+  laid over them says reach the place, and is lit the same to the byte.
 - **No culling, no LOD.** Eight thousand movers at nearly five million
   triangles cost under three milliseconds. The one exception is asked for:
   a static group in spans.
@@ -579,6 +585,49 @@ What the measurements settled, so nobody has to re-argue it:
   hundred swaying boxes three high (`standard sway` against `standard trees` in
   `perf:gpu`, 0.63 ms against 0.62), and nothing to be seen with the wind off.
   See `docs/specs/group-sway.md`.
+- **A group can be a made surface, from 0.55.0, in builds of its own.** The scene's own
+  material takes the same share of light as a colour whatever a thing is,
+  which suits a plastic toy and not gold beside paint beside rock.
+  `GameGroup.surface` says what the group is made of:
+
+      import { reliefOf } from 'artshape-render/game/surface';
+      renderer.setRelief([reliefOf(512, rockHeights, 0.03), reliefOf(512, scratchHeights, 0.004)]);
+      renderer.setStatic([
+        { mesh: coin, matrices, albedo: [1, 0.6, 0.2], roughness: 0.3, surface: { metal: 1, relief: 2, scale: 0.5, space: 'local' } },
+        { mesh: hull, matrices: one, albedo: [0.9, 0.5, 0.05], roughness: 0.5,
+          surface: { coat: 0.6, worn: { colour: [0.6, 0.6, 0.62], amount: 1 } } },
+        { mesh: cave, matrices: here, albedo: [0.3, 0.25, 0.2], roughness: 0.9, surface: { relief: 1, scale: 0.1, slope: 1.5, cavity: 0.8 } },
+      ]);
+
+  `metal` has no matte light and reflects in its own colour; anything else
+  reflects a little white. `coat` is lacquer over either, with its own narrow
+  highlight. `worn` is what shows where an edge is rubbed through. `glow` is
+  light the thing gives out. `relief` is a layer of `setRelief`'s, counted
+  from one, tiled `scale` times to a unit, its `slope` turning the normal and
+  its `cavity` darkening its hollows, fixed to the world or, for what moves,
+  to the thing (`space: 'local'`). `lit` has the reflections seen by the
+  lamps' own light at the place, so that metal in a black cave is black.
+  What differs over one mesh rides on its vertices, `Mesh.surface`,
+  `SURFACE_VERTEX` (8) floats each: a tint, how open the vertex is to the
+  light, its wear, its metal, a factor on its roughness and its share of the
+  glow. A mesh with none is plain all over, and `mergeMeshes` carries it.
+
+  Everything in `surface` is the group's, in a uniform of its own, so two
+  materials are two groups. Such a group may have `materials` or an `albedo`,
+  and is refused by name with patterns, a ground texture, a card or paint. It
+  may `sway`, through eight builds more, compiled when the first that does is
+  handed in. It is physically based only: a toon look, and clear water's mirror
+  of the scene, draw it plain, and there it stands still. `setRelief` takes up to sixteen square layers of
+  one size, a power of two and at most 1,024 across, and with none set every
+  surface is smooth. `economy.relief: false` is the ladder's rung for them.
+  Eight builds are compiled the first time such a group is handed in, again
+  at four samples if asked for; `prepare()` says when they are in, and until
+  then the group is drawn plain. A game that asks for none of it compiles the
+  same 46 pipelines and draws what v0.54.0 drew: every shader that existed is
+  the text it was, and the goldens hold the pixels.
+  It costs 0.15 ms a frame on an M4 Pro at 1280x800, over the ground and four
+  hundred boxes (`standard surface` against `standard pbr` in `perf:gpu`, 0.73 ms
+  against 0.58), and 0.06 with the reliefs off.
 - **A static group can be drawn in spans, from 0.51.0.** `GameGroup.spans` is
   `{ of: 'triangles' | 'placements', list }`, each span `{ first, count, box }`:
   a run of the mesh's triangles (a group of one placement) or of the
@@ -637,6 +686,25 @@ What the measurements settled, so nobody has to re-argue it:
   in the emit pass, so no two are alike and nothing is kept; `tumble: 0` holds
   each at its first angle. A disc takes the path it always did, to the pixel,
   and pays about 5% of a frame of fourteen thousand live for the larger particle.
+- **Particles can be smoke, stone, glass, sparks and drops, from 0.55.0.** Five
+  more shapes, the motes: `'puff'` (smoke, dust or flame: a ball of lumps, torn
+  at its edge, that thins into its `floor` and is not cut off by it), `'chip'` (a
+  faceted bit of something broken), `'shard'` (a sliver of glass), `'streak'` (a
+  spark, drawn out along its flight) and `'drop'` (a tear of water, or of
+  something molten). `lit: true` says the `colour` is what it is made of and not
+  light of its own: it is seen by the game's lights and its sun, brighter on the
+  side they are, and is black where none of them reach. `bounce` is the share of
+  its speed it keeps as it meets its `floor`, where it comes to rest and lies
+  until its life is out; left out, it goes as it lands, as every particle did.
+  They are drawn by a build of their own, compiled when one is first emitted or
+  when the game says `askMotes()` before `await renderer.prepare()`; until it is
+  in, one is drawn as a disc. A game that emits none compiles nothing and draws
+  what it drew, to the pixel. Bursts are drawn in the order they were emitted, so
+  what hides goes first and what glows goes last. `clearParticles()` takes every
+  one of them away at once, for a cut to another place.
+  A mote costs more than a disc wherever it covers the screen: a forest fire of
+  12,000 big ones is 8.4 ms a frame on an M4 Pro at 1280x800, against 3.4 for the
+  same fire in discs (`standard fire motes` against `standard fire` in `perf:gpu`).
 - **Sprites are particles the game places.** `setSprites(data, count)`,
   eight floats each (`SPRITE_STRIDE`: position and size, colour and alpha),
   draws soft camera-facing puffs where the game says, every frame, with the
