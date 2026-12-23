@@ -45,7 +45,8 @@ function widthAt(e: Exact, x: number, y: number, z: number): number {
     const d2 = (a - x) ** 2 + (b - y) ** 2 + (c - z) ** 2;
     if (d2 >= R * R) continue;
     near = Math.min(near, d2);
-    const t = (1 - d2 / (R * R)) ** 8;
+    // the eighth power, squared three times: this is where these tests spend their time
+    const u = 1 - d2 / (R * R), u2 = u * u, u4 = u2 * u2, t = u4 * u4;
     w += t; s += t * q;
   }
   return w ? e.K * (s / w) * (1 - near / (R * R)) ** 2 : 0;
@@ -172,6 +173,7 @@ function seam(e: Exact, from: Array<[number, number, number, number]>, n: number
     for (let it = 0; it < 60; it++) {
       // Newton on both: F = 0 and the distances equal
       const f = [F(e, ...p), e.d[0](...p) - e.d[1](...p)];
+      if (Math.abs(f[0]) < 1e-9 && Math.abs(f[1]) < 1e-9) break;
       const g = [F, (x: Exact, a: number, b: number, c: number) => x.d[0](a, b, c) - x.d[1](a, b, c)].map((fn) => [0, 1, 2].map((k) => {
         const q = [...p] as Vec3; q[k] += 1e-4;
         const r = [...p] as Vec3; r[k] -= 1e-4;
