@@ -245,6 +245,14 @@ What the measurements settled, so nobody has to re-argue it:
   did. A kept static half (`'keep'`) redraws a flowing static group each frame
   and keeps the rest, so it costs what that group costs and no more. Edges,
   foam and banks are the game's to draw as geometry of its own.
+  **A mesh that bends** takes `GameGroup.course` (`FlowCourse`): for every
+  vertex `place`, how far along and across the line it is, in place of the
+  mesh's x and y, and `heading`, the unit way the flow goes there (it may point
+  down, where a river goes over an edge, but not along the normal). Ripple,
+  crust and drift then follow the line; the other kinds are drawn as without
+  it. It draws through sixteen builds more, compiled when the first is handed
+  in (sixteen more again at four samples). It is refused on a group with no
+  flow kind, on clear water, and with arrays that are not the mesh's length.
 - **Clear water, from 0.29.0, is seen through.** A placement of kind 9
   (`FLOW_CLEAR`) is open water's twelve waves on a surface drawn in a pass of
   its own after the opaque scene, at one sample a pixel: the scene's depth is

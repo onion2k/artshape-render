@@ -209,6 +209,55 @@ describe('the flowing build of the scene shader', () => {
   });
 });
 
+describe('the coursed build of the scene shader', () => {
+  // the words that only a course's build has: not one may be in any other build, the flowing one among them
+  const COURSE_WORDS = ['COURSED', '@location(3) place', '@location(12) heading', 'vec3f(place', 'vec4f(heading', 'cross(out.normal, out.tx)'];
+  const coursed = (v: object = {}) => sceneSource({ flowing: true, coursed: true, ...v });
+
+  it('takes the place and the heading at the two slots the flowing build leaves free, and hands on tangents that are not flat', () => {
+    const src = coursed();
+    for (const word of [...COURSE_WORDS, 'const COURSED: bool = true;', 'const FLOWING: bool = true;', 'flowSurface']) expect(src, word).toContain(word);
+    expect(src).toContain('@location(7) tx: vec3f,');
+    expect(src).toContain('@location(8) ty: vec3f,');
+    // no slot is taken twice among the vertex stage's inputs
+    const stage = src.slice(src.indexOf('@vertex fn vsMain('), src.indexOf(') -> VsOut {'));
+    const slots = [...stage.matchAll(/@location\((\d+)\)/g)].map((m) => Number(m[1]));
+    expect(new Set(slots).size).toBe(slots.length);
+    expect(slots).toEqual(expect.arrayContaining([3, 12]));
+  });
+
+  it('is a flowing build whether or not that was said as well', () => {
+    expect(sceneSource({ coursed: true })).toBe(coursed());
+  });
+
+  it('gives a course to the three kinds laid on the mesh and no other, so open water, a glow and the old kinds are as they were', () => {
+    expect(coursed()).toContain('if (pattern.x > 4.5 && pattern.x < 7.5) {');
+  });
+
+  it('changes nothing of the fragment stage or the flow\'s fields: only the vertex stage and what is handed between them', () => {
+    const rest = (s: string) => s.slice(s.indexOf('fn cellHash'));
+    for (const toon of [false, true]) expect(rest(coursed({ toon }))).toBe(rest(sceneSource({ flowing: true, toon })));
+  });
+
+  it('is in no other build, not a word of it, whatever the other settings', () => {
+    for (const patterned of [false, true])
+      for (const toon of [false, true])
+        for (const v of [{}, { flowing: true }, { textured: true }, { carded: true }, { mirrored: true }, { flowing: true, mirrored: true }, { flowing: true, coursed: false }])
+          for (const word of COURSE_WORDS) expect(sceneSource({ patterned, toon, ...v }), `${word} in ${JSON.stringify(v)}`).not.toContain(word);
+    for (const word of COURSE_WORDS) expect(clearSource(), `${word} in the clear pass`).not.toContain(word);
+  });
+
+  it('leaves the flowing build as it was to the byte: the same text with or without the setting named', () => {
+    for (const toon of [false, true]) expect(sceneSource({ flowing: true, toon, coursed: false })).toBe(sceneSource({ flowing: true, toon }));
+  });
+
+  it('is refused with the builds the flowing one is refused with, and over another vertex stage', () => {
+    for (const v of [{ textured: true }, { carded: true }, { painted: true, toon: true }, { swaying: true }, { surfaced: true }])
+      expect(() => coursed(v), JSON.stringify(v)).toThrow(/cannot also be/);
+    expect(() => sceneWith('@vertex fn vsMain() -> VsOut { var out: VsOut; return out; }\n', { coursed: true })).toThrow(/flowing/);
+  });
+});
+
 describe('the mirrored build of the scene shader', () => {
   // the words that only the mirror's build has: not one may be in any other build
   const MIRROR_WORDS = ['MIRRORED', 'frame.spare1'];

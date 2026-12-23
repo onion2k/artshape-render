@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, isFlowKind, packFlow, usesFlow } from '../flow';
+import { COURSE_STRIDE, FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, checkCourse, isFlowKind, packCourse, packFlow, usesFlow } from '../flow';
 import { PATTERN_STRIDE } from '../renderer';
 
 describe('a flowing placement\'s eight floats', () => {
@@ -38,5 +38,34 @@ describe('a flowing placement\'s eight floats', () => {
     packFlow(p, PATTERN_STRIDE, { kind: FLOW_WATER, scale: 0.4, speed: 1.5, glow: 0.3, second: [0.5, 0.7, 1] });
     expect(usesFlow(p, PATTERN_STRIDE)).toBe(true);
     expect([...p.subarray(PATTERN_STRIDE)]).toEqual([8, Math.fround(0.4), 1.5, Math.fround(0.3), 0.5, Math.fround(0.7), 1, 0]);
+  });
+});
+
+describe('a course', () => {
+  /** Three vertices' worth, each number its own, so that a float out of place shows. */
+  const course = () => ({
+    place: new Float32Array([1, 2, 3, 4, 5, 6]),
+    heading: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, -1]),
+  });
+
+  it('is packed five floats a vertex: the place and then the heading, in the vertices\' own order', () => {
+    expect(COURSE_STRIDE).toBe(5);
+    expect([...packCourse(course(), 3)]).toEqual([1, 2, 1, 0, 0, 3, 4, 0, 1, 0, 5, 6, 0, 0, -1]);
+  });
+
+  it('is taken for a mesh whose vertices it has two and three floats apiece for, on a group that flows', () => {
+    expect(() => checkCourse(course(), { vertices: 3, flows: true, clear: false })).not.toThrow();
+  });
+
+  it('is refused by name on a group with no flow kind, and on clear water', () => {
+    expect(() => checkCourse(course(), { vertices: 3, flows: false, clear: false })).toThrow(/course.*no flow kind/);
+    expect(() => checkCourse(course(), { vertices: 3, flows: true, clear: true })).toThrow(/course.*clear water/);
+  });
+
+  it('is refused where either array is the wrong length for the mesh, short or long, and says both figures', () => {
+    for (const n of [4, 8]) expect(() => checkCourse({ ...course(), place: new Float32Array(n) }, { vertices: 3, flows: true, clear: false }))
+      .toThrow(new RegExp(`course.*place.*${n} floats.*3 vertices`));
+    for (const n of [6, 12]) expect(() => checkCourse({ ...course(), heading: new Float32Array(n) }, { vertices: 3, flows: true, clear: false }))
+      .toThrow(new RegExp(`course.*heading.*${n} floats.*3 vertices`));
   });
 });

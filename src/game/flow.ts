@@ -111,6 +111,56 @@ export function usesClear(patterns: Float32Array | undefined, stride: number): b
   return false;
 }
 
+/**
+ * The line a flow follows on a mesh that bends, given to a group as `GameGroup.course`. Without one the pattern runs
+ * along the mesh's own +x and its slope is turned into the normal by the placement's own axes, which is right for a
+ * strip and wrong for a river: a river winds, so what runs along it and across it has to be said at every vertex.
+ *
+ * It is read by ripple, crust and drift, the kinds laid on the mesh. Open water is laid in the world, a glow is still and
+ * the old kinds are drawn from where on the thing they are, so placements of those in the same group are drawn as they
+ * are without a course: they have nothing for it to say, and a group may mix them with a flow.
+ */
+export interface FlowCourse {
+  /**
+   * Two floats a vertex, in the mesh's vertices' order: how far along the line the vertex is, and how far across it
+   * (growing toward the normal crossed with the heading, which is the left looking downstream with the normal up, or a
+   * slope across the line is lit from the wrong side), in the pattern's units (the mesh's own, as `scale` and `speed` are), in place of the mesh's local x and y. The pattern
+   * travels toward more of the first, by `speed` a second. A river cut into several meshes keeps counting from its head,
+   * so that no seam shows where one ends.
+   */
+  place: Float32Array;
+  /**
+   * Three floats a vertex: the unit direction of flow there, in the mesh's own space. It may point down, where a river
+   * goes over an edge, but not along the vertex's normal, since what lies across the line is taken from the two.
+   */
+  heading: Float32Array;
+}
+
+/** Floats a vertex in a course's buffer: the place, then the heading. */
+export const COURSE_STRIDE = 5;
+
+/**
+ * Refuses a course by name: on a group that does not flow, since nothing would read it; on clear water, which is drawn by
+ * a pass of its own; and with arrays that are not the mesh's length, which would draw some other vertex's place.
+ */
+export function checkCourse(course: FlowCourse, group: { vertices: number; flows: boolean; clear: boolean }): void {
+  if (group.clear) throw new Error('a group with a course cannot be clear water: the clear pass lays its waves in the world and follows no line');
+  if (!group.flows) throw new Error('a group with a course has no flow kind for it: a course is what ripple, crust and drift run along');
+  const each: [string, Float32Array, number][] = [['place', course.place, 2], ['heading', course.heading, 3]];
+  for (const [name, array, per] of each)
+    if (array.length !== group.vertices * per) throw new Error(`a course's ${name} is ${per} floats a vertex, and this one has ${array.length} floats for ${group.vertices} vertices`);
+}
+
+/** A course's two arrays as the one buffer the coursed build reads, `COURSE_STRIDE` floats a vertex. */
+export function packCourse(course: FlowCourse, vertices: number): Float32Array<ArrayBuffer> {
+  const out = new Float32Array(vertices * COURSE_STRIDE);
+  for (let i = 0; i < vertices; i++) {
+    out.set(course.place.subarray(i * 2, i * 2 + 2), i * COURSE_STRIDE);
+    out.set(course.heading.subarray(i * 3, i * 3 + 3), i * COURSE_STRIDE + 2);
+  }
+  return out;
+}
+
 /** Replaces `from` by `to` in `text`, which must hold it once or the build (named `build`) is wrong: a change to the scene shader must change this too. */
 export function spliced(text: string, from: string, to: string, build = 'flowing'): string {
   if (!text.includes(from)) throw new Error(`the ${build} build cannot be made: the scene shader no longer has "${from}"`);
@@ -163,6 +213,39 @@ export const FLOW_SPLICES = {
     colour *= 1.0 - WATER_SHADOW * (1.0 - shaded);
   }
   return vec4f(finite(colour * frame.exposure), 1.0);
+`,
+  },
+} as const;
+
+/**
+ * What the coursed build changes of the flowing one, which is the vertex stage and what is handed on from it: the
+ * fragment stage and the fields are the same text, and read the course's place where they read the mesh's, and the
+ * heading where they read the placement's x axis. So it is spliced after `FLOW_SPLICES`, and finds what those put in.
+ */
+export const COURSE_SPLICES = {
+  /** The heading and what lies across it change over the mesh, so they are interpolated where the flowing build's axes are flat. */
+  struct: {
+    from: '@location(7) @interpolate(flat) tx: vec3f,\n  @location(8) @interpolate(flat) ty: vec3f,\n',
+    to: '@location(7) tx: vec3f,\n  @location(8) ty: vec3f,\n',
+  },
+  /** The course's own buffer, at the two vertex locations the flowing build leaves free. */
+  input: {
+    from: '  @location(9) pattern: vec4f, @location(10) second: vec4f,\n',
+    to: '  @location(9) pattern: vec4f, @location(10) second: vec4f,\n  @location(3) place: vec2f, @location(12) heading: vec3f,\n',
+  },
+  /**
+   * Chosen by the placement's kind, so that only the kinds laid on the mesh take it. What lies across is the normal
+   * crossed with the heading, turned over for a placement that is mirrored (its determinant under nought), as its own
+   * y axis would be.
+   */
+  vertex: {
+    from: '  out.ty = m1.xyz;\n',
+    to: `  out.ty = m1.xyz;
+  if (pattern.x > 4.5 && pattern.x < 7.5) {
+    out.local = vec3f(place, position.z);
+    out.tx = (model * vec4f(heading, 0.0)).xyz;
+    out.ty = cross(out.normal, out.tx) * sign(dot(cross(m0.xyz, m1.xyz), m2.xyz));
+  }
 `,
   },
 } as const;

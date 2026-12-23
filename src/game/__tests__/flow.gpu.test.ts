@@ -18,7 +18,8 @@ import { MeshBuilder, type Mesh } from '../../mesh/types';
 import { bakeEnvironment } from '../../render/env';
 import { DEFAULT_POST, FULL_ECONOMY, GameRenderer, PATTERN_STRIDE, type Antialias, type FrameMode, type GameEconomy, type GameGroup } from '../renderer';
 import { LightPool } from '../lights';
-import { FLOW_CRUST, FLOW_DRIFT, FLOW_RIPPLE, FLOW_WATER, packFlow } from '../flow';
+import { FLOW_CLEAR, FLOW_CRUST, FLOW_DRIFT, FLOW_GLOW, FLOW_RIPPLE, FLOW_WATER, packFlow, type FlowCourse } from '../flow';
+import { PAINT_STRIDE } from '../../mesh/paint';
 import { differing, readPixels, saveFrame, type Pixels } from './frame';
 
 const W = 192, H = 192;
@@ -782,6 +783,438 @@ describe('the flow material on the game renderer', () => {
       fresh.dispose();
     } finally {
       for (const m of Object.keys(originals)) device[m] = originals[m];
+    }
+  });
+
+  // A course: the line a flow follows on a mesh that bends.
+
+  /** Where a ribbon's middle is at `u`, nought to one, and which way it is going there. */
+  type Line = (u: number) => { x: number; y: number };
+
+  const BEND: Line = (u) => ({ x: -6 + 12 * u, y: 2.5 * Math.sin((-6 + 12 * u) * 0.55) });
+  const STATIONS = 96;
+
+  /** A quantity of the line at each station: where, which way, and how far along. */
+  function stations(line: Line) {
+    const out: { x: number; y: number; dx: number; dy: number; s: number }[] = [];
+    let s = 0;
+    for (let i = 0; i <= STATIONS; i++) {
+      const u = i / STATIONS, here = line(u), before = line(u - 1e-4), after = line(u + 1e-4);
+      const d = Math.hypot(after.x - before.x, after.y - before.y);
+      if (i) s += Math.hypot(here.x - out[i - 1].x, here.y - out[i - 1].y);
+      out.push({ ...here, dx: (after.x - before.x) / d, dy: (after.y - before.y) / d, s });
+    }
+    return out;
+  }
+
+  /** A flat ribbon `width` across along `line`, stations `from` to `to` of it, with its course: how far along the whole line, how far across. */
+  function ribbon(line: Line = BEND, width = 3, from = 0, to = STATIONS): { mesh: Mesh; course: FlowCourse } {
+    const all = stations(line).slice(from, to + 1);
+    const b = new MeshBuilder(), place: number[] = [], heading: number[] = [];
+    for (const p of all)
+      for (const side of [-1, 1]) {
+        b.vertex(p.x - p.dy * side * width / 2, p.y + p.dx * side * width / 2, 0, 0, 0, 1, 0, 0);
+        place.push(p.s, side * width / 2);
+        heading.push(p.dx, p.dy, 0);
+      }
+    for (let i = 0; i + 1 < all.length; i++) b.quad(i * 2, i * 2 + 2, i * 2 + 3, i * 2 + 1);
+    return { mesh: b.build(), course: { place: new Float32Array(place), heading: new Float32Array(heading) } };
+  }
+
+  /** A mesh in the plane with a course made of its own places: `place` from a vertex's x and y, and `heading` the same at every vertex. */
+  function courseOf(mesh: Mesh, place: (x: number, y: number) => [number, number] = (x, y) => [x, y], heading: [number, number, number] = [1, 0, 0]): FlowCourse {
+    const n = mesh.positions.length / 3;
+    const out = { place: new Float32Array(n * 2), heading: new Float32Array(n * 3) };
+    for (let i = 0; i < n; i++) {
+      out.place.set(place(mesh.positions[i * 3], mesh.positions[i * 3 + 1]), i * 2);
+      out.heading.set(heading, i * 3);
+    }
+    return out;
+  }
+
+  const LIT = { sunColour: [3, 3, 3] as [number, number, number], sunDir: [0.3, -0.5, 0.81] as [number, number, number], ambient: 0.4 };
+
+  /** A group of one placement of `flow` over a mesh, with a course where it has one. */
+  const coursedGroup = (mesh: Mesh, flow: Flow, albedo: [number, number, number], course?: FlowCourse, matrices: Float32Array = at(1)): GameGroup =>
+    ({ mesh, matrices, albedo, roughness: 0.2, patterns: flowOf(flow), course });
+
+  /** The mean absolute difference between two frames, over every channel. */
+  function apart(a: Pixels, b: Pixels): number {
+    let sum = 0;
+    for (let i = 0; i < a.rgb.length; i++) sum += Math.abs(a.rgb[i] - b.rgb[i]);
+    return sum / a.rgb.length;
+  }
+
+  /** How many pipelines `body` makes, counting from when it starts. */
+  async function counting<T>(body: (made: () => number) => Promise<T>): Promise<T> {
+    const device = gpu.device as unknown as Record<string, (...a: unknown[]) => unknown>;
+    let made = 0;
+    const originals: Record<string, (...a: unknown[]) => unknown> = {};
+    for (const m of ['createRenderPipelineAsync', 'createComputePipelineAsync', 'createRenderPipeline', 'createComputePipeline']) {
+      originals[m] = device[m];
+      device[m] = function (this: unknown, ...a: unknown[]) { made++; return originals[m].apply(this, a); };
+    }
+    try {
+      return await body(() => made);
+    } finally {
+      for (const m of Object.keys(originals)) device[m] = originals[m];
+    }
+  }
+
+  /** The frame at `time` of these static groups, once everything they ask for is in. */
+  async function of(groups: GameGroup[], time = 1.5, name = ''): Promise<Pixels> {
+    r.setStatic(groups);
+    await r.prepare();
+    return at_(time, name);
+  }
+
+  const AA: Antialias[] = ['none', 'msaa'];
+
+  for (const aa of AA)
+    it(`draws a bent ribbon cut into two meshes as it draws it whole, the pattern unbroken, at ${aa === 'msaa' ? 'four samples' : 'one sample'}`, async () => {
+      r.look = { ...r.look, ...LIT, antialias: aa };
+      for (const { name, flow, albedo } of KINDS) {
+        const whole = ribbon();
+        // cut where the bend is at its sharpest, well off the middle
+        const cut = Math.round(STATIONS * 0.73);
+        const a = ribbon(BEND, 3, 0, cut), b = ribbon(BEND, 3, cut, STATIONS);
+        const one = await of([coursedGroup(whole.mesh, flow, albedo, whole.course)], 1.5, `course ${name} ${aa}`);
+        const two = await of([coursedGroup(a.mesh, flow, albedo, a.course), coursedGroup(b.mesh, flow, albedo, b.course)]);
+        expect(differing(one, two), `${name}: cut and whole`).toBe(0);
+        // and it is the course that is drawn: the same ribbon without one is another picture
+        const without = await of([coursedGroup(whole.mesh, flow, albedo)]);
+        expect(differing(one, without), `${name}: with a course and without`).toBeGreaterThan(1500);
+      }
+    });
+
+  for (const aa of AA)
+    it(`draws a straight strip with a course of its own x and y as it draws the strip with none, at ${aa === 'msaa' ? 'four samples' : 'one sample'}`, async () => {
+      r.look = { ...r.look, ...LIT, antialias: aa };
+      const c = Math.cos(0.5), s = Math.sin(0.5);
+      const placed: Record<string, Float32Array> = {
+        'as it is': at(1),
+        'turned and grown': new Float32Array([1.3 * c, 1.3 * s, 0, 0, -1.3 * s, 1.3 * c, 0, 0, 0, 0, 1.3, 0, 0.5, -1, 0, 1]),
+        // a placement turned inside out, whose across is the other side of its heading
+        mirrored: new Float32Array([1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+      };
+      for (const { name, flow, albedo } of KINDS)
+        for (const [how, m] of Object.entries(placed)) {
+          const mesh = plane(9);
+          const bare = await of([coursedGroup(mesh, flow, albedo, undefined, m)]);
+          const own = await of([coursedGroup(mesh, flow, albedo, courseOf(mesh), m)]);
+          expect(spread(bare), 'something to compare').toBeGreaterThan(3);
+          expect(differing(bare, own), `${name}, ${how}`).toBe(0);
+        }
+    });
+
+  it('turns the slope\'s light with the heading: a course that runs along the mesh\'s y is the square turned a quarter on its placement', async () => {
+    r.look = { ...r.look, ...LIT, ambient: 0 };
+    const quarter = new Float32Array([0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const same: [number, number, number] = [0.3, 0.3, 0.3];
+    for (const kind of [FLOW_RIPPLE, FLOW_CRUST, FLOW_DRIFT]) {
+      const flow = { kind, speed: 1, second: same }, mesh = plane(9);
+      const turned = await of([coursedGroup(mesh, flow, same, undefined, quarter)]);
+      const along = await of([coursedGroup(mesh, flow, same, courseOf(mesh, (x, y) => [y, -x], [0, 1, 0]))]);
+      expect(spread(turned), `${kind}: something to compare`).toBeGreaterThan(3);
+      // the two squares are cut into triangles along different diagonals, so a last bit may differ
+      expect(apart(turned, along), `kind ${kind}`).toBeLessThan(0.05);
+    }
+  });
+
+  it('moves the pattern along the course and not along the mesh\'s own x', async () => {
+    const speed = 2, dt = 0.329, expected = speed * dt * PX_PER_UNIT;
+    for (const { name, flow, albedo } of [KINDS[0], KINDS[1]]) {
+      const mesh = plane(12);
+      r.setStatic([coursedGroup(mesh, { ...flow, speed, glow: 0 }, albedo, courseOf(mesh, (x, y) => [y, -x], [0, 1, 0]))]);
+      await r.prepare();
+      const a = await at_(3), b = await at_(3 + dt);
+      // the mesh's +y is up the frame, which is toward its first row
+      const off = (dx: number, dy: number) => {
+        let sum = 0, n = 0;
+        for (let y = 60; y < 132; y++)
+          for (let x = 60; x < 132; x++)
+            for (let c = 0; c < 3; c++) { sum += Math.abs(b.rgb[(y * W + x) * 3 + c] - a.rgb[((y - dy) * W + x - dx) * 3 + c]); n++; }
+        return sum / n;
+      };
+      let best = { dx: 0, dy: 0, fit: Infinity };
+      for (let dy = -20; dy <= 20; dy++)
+        for (let dx = -20; dx <= 20; dx++) {
+          const fit = off(dx, dy);
+          if (fit < best.fit) best = { dx, dy, fit };
+        }
+      expect(Math.abs(best.dy + expected), `${name}: moved ${best.dx}, ${best.dy}, where ${expected.toFixed(1)} up is the speed`).toBeLessThanOrEqual(1.5);
+      expect(Math.abs(best.dx), `${name}: and not along x`).toBeLessThanOrEqual(1);
+      expect(best.fit, `${name}: moved, it is the same picture`).toBeLessThan(off(0, 0) * 0.5);
+    }
+  });
+
+  it('carries the pattern round a bend: a later clock is the same picture turned about the middle of an arc', async () => {
+    r.look = { ...r.look, ...LIT };
+    // three quarters of a ring, going anticlockwise, cut into as many stations as let it be turned by a whole number of them
+    const R = 4.5, SWEEP = 1.5 * Math.PI;
+    const arc: Line = (u) => ({ x: R * Math.cos(u * SWEEP), y: R * Math.sin(u * SWEEP) });
+    const turn = (angle: number) => new Float32Array([Math.cos(angle), Math.sin(angle), 0, 0, -Math.sin(angle), Math.cos(angle), 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    for (const { name, flow, albedo } of [KINDS[0], KINDS[1]]) {
+      const g = ribbon(arc, 2.4), speed = 2;
+      const angle = SWEEP * 8 / STATIONS, dt = angle * R / speed;
+      const later = await of([coursedGroup(g.mesh, { ...flow, speed, glow: 0 }, albedo, g.course)], 1 + dt, `course arc ${name}`);
+      const turned = await of([coursedGroup(g.mesh, { ...flow, speed, glow: 0 }, albedo, g.course, turn(angle))], 1);
+      const still = await of([coursedGroup(g.mesh, { ...flow, speed, glow: 0 }, albedo, g.course)], 1);
+      // the part of the ring both arcs cover, well inside their ends; chords and the camera's slight tilt leave a pixel's room
+      let fit = 0, unmoved = 0, n = 0;
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) {
+          const wx = (x + 0.5 - W / 2) / PX_PER_UNIT, wy = (H / 2 - y - 0.5) / PX_PER_UNIT;
+          const rad = Math.hypot(wx, wy), th = (Math.atan2(wy, wx) + 2 * Math.PI) % (2 * Math.PI);
+          if (rad < R - 0.9 || rad > R + 0.9 || th < angle + 0.15 || th > SWEEP - 0.15) continue;
+          for (let c = 0; c < 3; c++) {
+            const i = (y * W + x) * 3 + c;
+            fit += Math.abs(later.rgb[i] - turned.rgb[i]);
+            unmoved += Math.abs(later.rgb[i] - still.rgb[i]);
+            n++;
+          }
+        }
+      expect(n, 'the ring is in the frame').toBeGreaterThan(3000);
+      expect(fit / n, `${name}: turned, against ${(unmoved / n).toFixed(2)} unmoved`).toBeLessThan(unmoved / n * 0.2);
+    }
+  });
+
+  it('draws open water, a glow and the old kinds in a coursed group as they are drawn without a course, beside a ripple that takes it', async () => {
+    r.look = { ...r.look, ...LIT };
+    const mesh = plane(3.6);
+    // a course nothing like the mesh's own places, so a kind that read it would be seen to
+    const odd = courseOf(mesh, (x, y) => [y * 2.3 + 7, x * 0.4 - 3], [0, 1, 0]);
+    const flows: Flow[] = [{ kind: FLOW_WATER, scale: 0.6, speed: 1, glow: 0.4 }, { kind: FLOW_GLOW, glow: 1 }, { kind: 1, scale: 1, speed: 0.3 }, { kind: FLOW_RIPPLE, speed: 1 }];
+    const group = (course?: FlowCourse): GameGroup => ({
+      mesh, course, albedo: [0.1, 0.2, 0.25], roughness: 0.3,
+      matrices: new Float32Array(flows.flatMap((_, i) => [...at(1, i < 3 ? -4 + i * 4 : 0, i < 3 ? 3 : -3, 0)])),
+      patterns: new Float32Array(flows.flatMap((f) => [...flowOf(f)])),
+    });
+    const bare = await of([group()]), coursed = await of([group(odd)]);
+    // the top half holds the three that have nothing to say to a course, and the bottom the ripple
+    const half = (p: Pixels, lower: boolean): Pixels => ({ width: p.width, height: H / 2, rgb: p.rgb.subarray(lower ? W * H / 2 * 3 : 0, lower ? W * H * 3 : W * H / 2 * 3) });
+    expect(differing(half(bare, false), half(coursed, false)), 'water, glow and swirl').toBe(0);
+    expect(differing(half(bare, true), half(coursed, true)), 'the ripple').toBeGreaterThan(200);
+  });
+
+  it('compiles its own builds when first handed a course and not before, at one sample and at four, and `prepare` waits for them', async () => {
+    await counting(async (made) => {
+      const g = ribbon(), { flow, albedo } = KINDS[0];
+      const fresh = await make();
+      expect(made(), 'pipelines made before ready').toBe(PIPELINES_AT_0_19);
+      fresh.setStatic([coursedGroup(g.mesh, flow, albedo)]);
+      await fresh.prepare();
+      expect(made(), 'a flow with no course').toBe(PIPELINES_AT_0_19 + FLOWING_BUILDS);
+      fresh.setStatic([coursedGroup(g.mesh, flow, albedo, g.course)]);
+      expect(made(), 'the first course').toBe(PIPELINES_AT_0_19 + FLOWING_BUILDS * 2);
+      await fresh.prepare();
+      fresh.setDynamic([coursedGroup(g.mesh, flow, albedo, g.course)]);
+      await fresh.prepare();
+      expect(made(), 'and not again for the next').toBe(PIPELINES_AT_0_19 + FLOWING_BUILDS * 2);
+      // four samples after: the scene's thirty-two, the effects, particles (two) and fog, and both sixteens again
+      fresh.look = { ...fresh.look, antialias: 'msaa' };
+      await fresh.prepare();
+      const before = made();
+      expect(before - (PIPELINES_AT_0_19 + FLOWING_BUILDS * 2), 'four samples after a course').toBe(32 + 1 + 1 + 2 + 1 + FLOWING_BUILDS * 2);
+      fresh.dispose();
+      // and four samples first: a course alone makes its own sixteen at each count, and no plain flowing build
+      const second = await make();
+      second.look = { ...second.look, antialias: 'msaa' };
+      await second.prepare();
+      const alone = made();
+      second.setDynamic([coursedGroup(g.mesh, flow, albedo, g.course)]);
+      expect(made() - alone, 'a course after four samples').toBe(FLOWING_BUILDS * 2);
+      await second.prepare();
+      second.time = 1;
+      const a = await draw('', 'redraw', second);
+      second.time = 2;
+      expect(differing(a, await draw('', 'redraw', second)), 'and it moves in the first frames after `prepare`').toBeGreaterThan(500);
+      second.dispose();
+    });
+  });
+
+  it('has its builds in when `prepare` says so, however long they take', async () => {
+    const device = gpu.device;
+    const real = device.createRenderPipelineAsync;
+    let held = 0;
+    device.createRenderPipelineAsync = function (d: GPURenderPipelineDescriptor) {
+      const made = real.call(device, d);
+      if (!d.label?.includes('-coursed')) return made;
+      held++;
+      return made.then((p) => new Promise<GPURenderPipeline>((done) => { setTimeout(() => done(p), 300); }));
+    };
+    try {
+      const fresh = await make();
+      const g = ribbon(), { flow, albedo } = KINDS[0];
+      fresh.setStatic([coursedGroup(g.mesh, flow, albedo, g.course)]);
+      await fresh.prepare();
+      expect(held, 'the coursed builds').toBe(FLOWING_BUILDS);
+      fresh.time = 1;
+      const a = await draw('', 'redraw', fresh);
+      fresh.time = 2;
+      expect(differing(a, await draw('', 'redraw', fresh)), 'it moves in the first frames after `prepare`').toBeGreaterThan(500);
+      fresh.dispose();
+    } finally {
+      device.createRenderPipelineAsync = real;
+    }
+  });
+
+  it('draws a coursed group as the speckle until its build is in, still', async () => {
+    const fresh = await make();
+    const g = ribbon(), flow: Flow = { kind: FLOW_RIPPLE, scale: 1, speed: 2, second: [0.1, 0.5, 0.9] };
+    fresh.setStatic([coursedGroup(g.mesh, flow, DARK, g.course)]);
+    const tex = () => gpu.device.createTexture({ size: [W, H], format: gpu.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const [a, b] = [tex(), tex()];
+    fresh.time = 0;
+    const early = draw('', 'redraw', fresh, a);
+    fresh.time = 5;
+    const later = draw('', 'redraw', fresh, b);
+    const [first, second] = [await early, await later];
+    expect(differing(first, second), 'still').toBe(0);
+    expect(spread(first), 'and drawn').toBeGreaterThan(2);
+    a.destroy(); b.destroy();
+    fresh.dispose();
+  });
+
+  it('draws a coursed group in every rung and look, kept and drawn afresh, with shadows and occlusion, at both sample counts and after a resize', async () => {
+    const g = ribbon(), flow: Flow = { kind: FLOW_RIPPLE, scale: 1, speed: 3, second: [0.1, 0.5, 0.9] };
+    const ground: GameGroup = { mesh: plane(14), matrices: at(1, 0, 0, -1), albedo: [0.4, 0.35, 0.3], roughness: 0.8 };
+    const sizes = [[1, 1], [37, 23], [W, H]];
+    for (const aa of AA) {
+      r.look = { ...r.look, ...LIT, antialias: aa, occlusion: 1, occlusionRadius: 2 };
+      r.setSunShadow({ min: [-8, -8, -2], max: [8, 8, 2] });
+      r.setStatic([ground, coursedGroup(g.mesh, flow, DARK, g.course)]);
+      r.setDynamic([coursedGroup(g.mesh, flow, DARK, g.course, at(0.5, 0, 4, 1))]);
+      await r.prepare();
+      for (const shading of ['pbr', 'toon'] as const)
+        for (const rung of [{}, { shadows: false }, { points: false }, { cullLights: false }] as Partial<GameEconomy>[]) {
+          r.look = { ...r.look, shading };
+          r.economy = { ...FULL_ECONOMY, shadows: true, ...rung };
+          const then = await at_(1);
+          expect(differing(then, await at_(2)), `${aa} ${shading} ${JSON.stringify(rung)} moves`).toBeGreaterThan(1000);
+          // and it is the coursed build of that rung, not a straight flow standing in for one that is not there
+          r.setStatic([ground, coursedGroup(g.mesh, flow, DARK)]);
+          expect(differing(then, await at_(1)), `${aa} ${shading} ${JSON.stringify(rung)} follows the course`).toBeGreaterThan(1000);
+          r.setStatic([ground, coursedGroup(g.mesh, flow, DARK, g.course)]);
+        }
+      r.economy = { ...FULL_ECONOMY, shadows: true };
+      r.look = { ...r.look, shading: 'pbr' };
+      await at_(1, '', 'keep');
+      const kept = await at_(2.5, `course keep ${aa}`, 'keep');
+      expect(differing(kept, await at_(2.5)), `${aa}: a kept frame is the one drawn afresh`).toBe(0);
+      for (const [w, h] of sizes) {
+        r.resize(w, h);
+        const t = gpu.device.createTexture({ size: [w, h], format: gpu.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+        gpu.device.pushErrorScope('validation');
+        expect(r.frame(t.createView(), 'redraw')).toBe(true);
+        expect(r.frame(t.createView(), 'keep')).toBe(true);
+        expect((await gpu.device.popErrorScope())?.message ?? null).toBeNull();
+        t.destroy();
+      }
+    }
+    r.setSunShadow(null);
+    r.look = { ...r.look, occlusion: 0 };
+  });
+
+  it('draws a coursed group in spans of its triangles, the runs out of view left out, as it draws those triangles alone', async () => {
+    const g = ribbon(), { flow, albedo } = KINDS[0];
+    const triangles = g.mesh.indices.length / 3, first = 50;
+    const box = (z: number) => ({ min: [-8, -8, z - 1] as [number, number, number], max: [8, 8, z + 1] as [number, number, number] });
+    // the first span said to stand far off, so the one run drawn starts part way along the indices and the course with it
+    const rest = await of([coursedGroup({ ...g.mesh, indices: g.mesh.indices.slice(first * 3) }, flow, albedo, g.course)]);
+    const spanned = await of([{ ...coursedGroup(g.mesh, flow, albedo, g.course), spans: { of: 'triangles', list: [{ first: 0, count: first, box: box(5000) }, { first, count: triangles - first, box: box(0) }] } }]);
+    expect(spread(rest), 'something is drawn').toBeGreaterThan(3);
+    expect(differing(rest, spanned)).toBe(0);
+  });
+
+  it('draws a coursed group by its course in the clear water\'s mirror', async () => {
+    const water: GameGroup = { mesh: plane(16), matrices: at(1), albedo: [0.1, 0.4, 0.4], roughness: 0.2, patterns: flowOf({ kind: FLOW_CLEAR, scale: 0.4, speed: 0, glow: 0, second: [0.02, 0.05, 0.1] }) };
+    const g = ribbon();
+    const scene = async (mirrorScene: boolean, course?: FlowCourse) => {
+      r.look = { ...r.look, ...LIT, clear: { mirrorScene } };
+      r.setStatic([water, coursedGroup(g.mesh, { ...KINDS[1].flow, speed: 0, glow: 3 }, KINDS[1].albedo, course, at(1, 0, 3, 1.5))]);
+      await r.prepare();
+      await at_(1);
+      await r.prepare();
+      return at_(1, `course mirror ${mirrorScene} ${!!course}`);
+    };
+    r.camera.position = [0, -250, 170];
+    try {
+      const a = await scene(true, g.course), b = await scene(true), c = await scene(false, g.course), d = await scene(false);
+      let reflected = 0;
+      for (let i = 0; i < a.rgb.length; i += 3) {
+        const same = (p: Pixels, q: Pixels) => Math.abs(p.rgb[i] - q.rgb[i]) + Math.abs(p.rgb[i + 1] - q.rgb[i + 1]) + Math.abs(p.rgb[i + 2] - q.rgb[i + 2]) < 8;
+        // where the ribbon itself is not what differs, and the mirrored one is
+        if (same(c, d) && !same(a, b)) reflected++;
+      }
+      expect(reflected, 'pixels of the reflection that follow the course').toBeGreaterThan(200);
+    } finally {
+      r.camera.position = [0, -30, 300];
+      r.look = { ...r.look, clear: undefined };
+    }
+  });
+
+  it('refuses by name a course on a group that does not flow, on clear water, or of the wrong length, and keeps the scene it had', async () => {
+    const g = ribbon(), { flow, albedo } = KINDS[0];
+    const good = coursedGroup(g.mesh, flow, albedo, g.course);
+    const before = await of([good]);
+    const bad: [string, GameGroup, RegExp][] = [
+      ['no patterns', { ...good, patterns: undefined }, /course.*no flow kind/],
+      ['an old kind', { ...good, patterns: flowOf({ kind: 4 }) }, /course.*no flow kind/],
+      ['clear water', { ...good, patterns: flowOf({ kind: FLOW_CLEAR }) }, /course.*clear water/],
+      ['a short place', { ...good, course: { ...g.course, place: g.course.place.subarray(2) } }, /course.*place/],
+      ['a long heading', { ...good, course: { ...g.course, heading: new Float32Array(g.course.heading.length + 3) } }, /course.*heading/],
+    ];
+    for (const [name, group, why] of bad) {
+      expect(() => r.setStatic([good, group]), name).toThrow(why);
+      expect(() => r.setDynamic([group]), name).toThrow(why);
+      expect(differing(before, await at_(1.5)), `${name}: the scene it had`).toBe(0);
+    }
+  });
+
+  it('refuses a course beside a texture, a card, paint, sway or a surface, each by the refusal that flow has', async () => {
+    const g = ribbon(), { flow, albedo } = KINDS[0];
+    const good = coursedGroup(g.mesh, flow, albedo, g.course);
+    const bad: [string, GameGroup, RegExp][] = [
+      ['a texture', { ...good, texture: new Float32Array([1, 1, 1, 0]) }, /texture and a flow kind/],
+      ['a card', { ...good, card: { layer: 1 } }, /card and a flow kind/],
+      ['paint', { ...good, mesh: { ...g.mesh, paint: new Float32Array(PAINT_STRIDE * g.mesh.positions.length / 3) } }, /paint and .*flow kind/],
+      ['sway', { ...good, sway: { strength: 1, height: 1 } }, /sway and also a flow kind/],
+      ['a surface', { ...good, surface: {} }, /surface and also patterns/],
+    ];
+    for (const [name, group, why] of bad) {
+      expect(() => r.setStatic([group]), name).toThrow(why);
+      expect(() => r.setDynamic([group]), name).toThrow(why);
+    }
+  });
+
+  it('lets a course\'s buffer go when its group is dropped, replaced or disposed of', async () => {
+    const device = gpu.device;
+    const real = device.createBuffer;
+    let made = 0, gone = 0;
+    device.createBuffer = function (d: GPUBufferDescriptor) {
+      const b = real.call(device, d);
+      if (d.label !== 'course') return b;
+      made++;
+      const destroy = b.destroy;
+      b.destroy = () => { gone++; destroy.call(b); };
+      return b;
+    };
+    try {
+      const fresh = await make(), g = ribbon(), { flow, albedo } = KINDS[0];
+      const group = coursedGroup(g.mesh, flow, albedo, g.course);
+      fresh.setStatic([group]);
+      fresh.setDynamic([group, group]);
+      expect([made, gone]).toEqual([3, 0]);
+      fresh.setStatic([group]);
+      expect([made, gone], 'replaced').toEqual([4, 1]);
+      fresh.setDynamic([]);
+      expect([made, gone], 'dropped').toEqual([4, 3]);
+      await fresh.prepare();
+      fresh.dispose();
+      expect([made, gone], 'disposed').toEqual([4, 4]);
+    } finally {
+      device.createBuffer = real;
     }
   });
 

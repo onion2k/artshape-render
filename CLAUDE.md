@@ -209,6 +209,13 @@ What to copy the shape of:
   elsewhere"; `flow.gpu.test.ts` holds that a game that does not ask draws
   the same at any time and compiles nothing, and each kind, the clock, the
   glow and the rest of the checklist; `perf.gpu.test.ts` has its scene.
+- **A course for a flow that bends:** `GameGroup.course` (`FlowCourse`, `flow.ts`: `place`, two floats a vertex, and
+  `heading`, three) is the flowing build again with the two spliced into its vertex stage (`COURSE_SPLICES`,
+  `SceneVariant.coursed`, locations 3 and 12), so the fragment stage and every other build are the text they were.
+  `checkCourse` refuses and `packCourse` interleaves, both pure; the renderer's `checkGroupCourses` runs before anything
+  is let go, so a refused call keeps the scene. The vertex stage takes the course for kinds 5 to 7 alone, chosen by the
+  placement's kind: water, glow and the old kinds in the same group are drawn as without one. A coursed group asks
+  `askCourse` and not `askFlow`. `flow.test.ts`, `shaders.test.ts` and `flow.gpu.test.ts` hold it.
 - **A setting of the look read under a uniform:** the toon light
   (`bandSoftness`, `shadeColour`, `rim`, `skyLight`, `form`). A few instructions a
   pixel, so a uniform and not a permutation; `toonUniform` packs a look that

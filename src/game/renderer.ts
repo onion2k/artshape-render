@@ -44,7 +44,7 @@ import { ContactOcclusion } from '../render/ao';
 import { STILL, checkField, type GrassField, type GrassOptions, type Wind } from './grass';
 import { GrassPass } from './grass-pass';
 import { MAX_GLOSS, MAX_SHEEN } from './toon';
-import { FLOW_CLEAR, usesClear, usesFlow } from './flow';
+import { COURSE_STRIDE, FLOW_CLEAR, checkCourse, packCourse, usesClear, usesFlow, type FlowCourse } from './flow';
 import { CLEAR_FRAME_FLOATS, RING_FLOATS, RING_SLOTS, clearDepthSource, packRings, packClearFrame, resolveClear, type ClearWater } from './clear';
 import { GRAVITY_MM } from './waves';
 import { checkShoreField, packShoreField, type ShoreField } from './shore';
@@ -142,6 +142,17 @@ export interface GameGroup {
    */
   patterns?: Float32Array;
   /**
+   * The line the group's flow follows where the mesh bends (`FlowCourse`, in `flow.ts`): for each vertex, how far along
+   * and across it is, and which way the flow goes there. Ripple, crust and drift then run along the line, with their
+   * slopes turned by it, instead of along the mesh's +x; placements of other kinds are drawn as without one. It is the
+   * mesh's, so every placement of the group shares it. A group with one is drawn through builds compiled when the first
+   * is handed in (`prepare()` says when they are in; until then it is drawn as the speckle of kind 4, or, where another
+   * group has already brought the flowing builds in, as a flow without a course). Refused with no flow kind, on
+   * clear water, with arrays that are not the mesh's length, and, as any flow is, with a texture, a card, paint, sway or
+   * a surface. Left out, the group is drawn exactly as it was.
+   */
+  course?: FlowCourse;
+  /**
    * A texture per placement, `TEXTURE_STRIDE` floats each: the layer of the
    * ground texture it wears (counted from one; nought for none), how many
    * times the layer tiles across a unit of the world, how far the layer's
@@ -234,7 +245,7 @@ export interface GameGroup {
 /** Where the frame uniform's clock is: the toon light's first spare, after `toonUniform`'s 32 and the finish's 21. */
 const CLOCK_AT = 32 + 21;
 /** The bits of a mirror build's mask (`GameRenderer.mirrorMask`): the rungs it is drawn on, the look's, and the kind of group. */
-const MIRROR_SHADOWS = 1, MIRROR_POINTS = 2, MIRROR_TOON = 4, MIRROR_PATTERNED = 8, MIRROR_FLOWING = 16, MIRROR_TEXTURED = 32, MIRROR_CARDED = 64, MIRROR_PAINTED = 128;
+const MIRROR_SHADOWS = 1, MIRROR_POINTS = 2, MIRROR_TOON = 4, MIRROR_PATTERNED = 8, MIRROR_FLOWING = 16, MIRROR_TEXTURED = 32, MIRROR_CARDED = 64, MIRROR_PAINTED = 128, MIRROR_COURSED = 256;
 
 /** Eight floats a placement's pattern: kind, scale, seed and a spare, then the second colour and a spare; a flow kind's seed is its speed and its spare its glow. */
 export const PATTERN_STRIDE = 8;
@@ -805,6 +816,17 @@ for (const toon of [false, true])
     for (const points of [true, false])
       for (const cullLights of [true, false]) FLOW_VARIANTS.push({ cullLights, points, shadows, patterned: true, flowing: true, toon });
 
+/** The flowing builds again, following a course: not made until a group with one is handed in. */
+const COURSED_VARIANTS: SceneVariant[] = FLOW_VARIANTS.map((v) => ({ ...v, coursed: true }));
+/** A course's buffer, place and heading, at the two vertex locations the flowing build leaves free. */
+const COURSE_LAYOUT: GPUVertexBufferLayout = {
+  arrayStride: COURSE_STRIDE * 4, stepMode: 'vertex',
+  attributes: [
+    { shaderLocation: 3, offset: 0, format: 'float32x2' as GPUVertexFormat },
+    { shaderLocation: 12, offset: 8, format: 'float32x3' as GPUVertexFormat },
+  ],
+};
+
 /**
  * The builds of the scene shader that sway, for a group with patterns or without: every rung of the ladder, in both
  * looks. Not made up front: a game that has no swaying group never compiles one, and one whose swaying groups have no
@@ -858,6 +880,8 @@ interface Uploaded {
   patterned: boolean;
   /** Whether any placement's pattern is a flow kind, which the static half redraws every frame and the flowing build draws. */
   flowing: boolean;
+  /** A coursed group's place and heading, `COURSE_STRIDE` floats a vertex; none for a group without a course. */
+  course: GPUBuffer | null;
   /** Every placement's texture, four floats each, for a group that has any layer named; none for a group that does not, which is drawn by a build that never reads it. */
   texture: GPUBuffer | null;
   /** Whether the group draws through the textured build. */
@@ -923,6 +947,8 @@ export class GameRenderer {
   private msaaBuild: Promise<void> | null = null;
   /** The flowing builds, made the first time a group with a flow kind is handed in and never before. */
   private flowBuild: Promise<void> | null = null;
+  /** The coursed builds, made the first time a group with a course is handed in and never before. */
+  private courseBuild: Promise<void> | null = null;
   /** The textured builds, made the first time a group with a texture is handed in and never before. */
   private textureBuild: Promise<void> | null = null;
   /** The carded builds, made the first time a card group is handed in and never before. */
@@ -1507,7 +1533,7 @@ export class GameRenderer {
   }
 
   private static key(v: SceneVariant, samples = 1) {
-    return `${v.cullLights === false ? 'naive' : 'culled'}-${v.points === false ? 'sun' : 'points'}-${v.shadows === false ? 'flat' : 'shadowed'}${v.patterned ? '-patterned' : ''}${v.flowing ? '-flowing' : ''}${v.textured ? '-textured' : ''}${v.carded ? '-carded' : ''}${v.painted ? '-painted' : ''}${v.swaying ? '-swaying' : ''}${v.surfaced ? '-surfaced' : ''}${v.mirrored ? '-mirrored' : ''}${v.toon ? '-toon' : ''}${samples > 1 ? `-x${samples}` : ''}`;
+    return `${v.cullLights === false ? 'naive' : 'culled'}-${v.points === false ? 'sun' : 'points'}-${v.shadows === false ? 'flat' : 'shadowed'}${v.patterned ? '-patterned' : ''}${v.flowing ? '-flowing' : ''}${v.coursed ? '-coursed' : ''}${v.textured ? '-textured' : ''}${v.carded ? '-carded' : ''}${v.painted ? '-painted' : ''}${v.swaying ? '-swaying' : ''}${v.surfaced ? '-surfaced' : ''}${v.mirrored ? '-mirrored' : ''}${v.toon ? '-toon' : ''}${samples > 1 ? `-x${samples}` : ''}`;
   }
 
   /** A build of the scene shader as a pipeline, at one sample a pixel or several. */
@@ -1523,6 +1549,7 @@ export class GameRenderer {
           INSTANCE_LAYOUT,
           MATERIAL_LAYOUT,
           PATTERN_LAYOUT,
+          ...(v.coursed ? [COURSE_LAYOUT] : []),
           ...(v.textured ? [TEXTURE_LAYOUT] : []),
           ...(v.carded ? [UV_LAYOUT, CARD_LAYOUT] : []),
           ...(v.painted ? [PAINT_LAYOUT] : []),
@@ -1584,6 +1611,7 @@ export class GameRenderer {
     this.askAntialias();
     await this.antialiasBuilt;
     await this.flowBuild;
+    await this.courseBuild;
     await this.textureBuild;
     await this.cardBuild;
     await this.paintBuild;
@@ -1974,11 +2002,16 @@ export class GameRenderer {
     this.flowBuild ??= this.compileFlow();
   }
 
-  private compileFlow(): Promise<void> {
+  /** Starts the coursed builds, once, the first time a group with a course is handed in; as `askFlow` does the flowing ones. */
+  private askCourse() {
+    this.courseBuild ??= this.compileFlow(COURSED_VARIANTS);
+  }
+
+  private compileFlow(variants = FLOW_VARIANTS): Promise<void> {
     const { device } = this.ctx;
     const four = this.msaaBuild !== null;
     const waits: Promise<unknown>[] = [];
-    for (const v of FLOW_VARIANTS) {
+    for (const v of variants) {
       const key = GameRenderer.key(v);
       const module = shader(device, sceneSource(v), `game scene ${key}`);
       this.sceneModules.set(key, module);
@@ -2342,7 +2375,7 @@ export class GameRenderer {
   private async compileMsaa() {
     const { device } = this.ctx;
     // the flowing builds too, if a group has asked for them: their modules are made as soon as it does
-    const variants = [...SCENE_VARIANTS, ...(this.flowBuild ? FLOW_VARIANTS : []), ...(this.textureBuild ? TEXTURED_VARIANTS : []), ...(this.cardBuild ? CARDED_VARIANTS : []), ...(this.paintBuild ? PAINTED_VARIANTS : []), ...SWAY_VARIANTS.filter((v) => this.swayBuilds[v.patterned ? 1 : 0]), ...(this.surfaceBuild ? SURFACED_VARIANTS : []), ...(this.surfaceSwayBuild ? SURFACED_SWAY_VARIANTS : [])];
+    const variants = [...SCENE_VARIANTS, ...(this.flowBuild ? FLOW_VARIANTS : []), ...(this.courseBuild ? COURSED_VARIANTS : []), ...(this.textureBuild ? TEXTURED_VARIANTS : []), ...(this.cardBuild ? CARDED_VARIANTS : []), ...(this.paintBuild ? PAINTED_VARIANTS : []), ...SWAY_VARIANTS.filter((v) => this.swayBuilds[v.patterned ? 1 : 0]), ...(this.surfaceBuild ? SURFACED_VARIANTS : []), ...(this.surfaceSwayBuild ? SURFACED_SWAY_VARIANTS : [])];
     const waits: Promise<unknown>[] = variants.map((v) => v.carded ? this.cardMsaa(v) :
       device.createRenderPipelineAsync(this.sceneDescriptor(v, this.sceneModules.get(GameRenderer.key(v))!, SAMPLES))
         .then((p) => { this.scenePipelines.set(GameRenderer.key(v, SAMPLES), p); }));
@@ -2657,7 +2690,9 @@ export class GameRenderer {
         device.queue.writeBuffer(pattern, 0, out);
         flowing = !clear && usesFlow(out, PATTERN_STRIDE);
       }
-      if (flowing) this.askFlow();
+      const course = g.course ? bufferFrom(device, packCourse(g.course, g.mesh.positions.length / 3), GPUBufferUsage.VERTEX, 'course') : null;
+      if (course) this.askCourse();
+      else if (flowing) this.askFlow();
       if (clear) this.askClear();
       let texture: GPUBuffer | null = null;
       if (textured) {
@@ -2729,6 +2764,7 @@ export class GameRenderer {
         pattern,
         patterned: !!g.patterns,
         flowing,
+        course,
         texture,
         textured,
         paint,
@@ -2772,7 +2808,15 @@ export class GameRenderer {
   private static release(groups: Uploaded[]) {
     for (const g of groups) {
       g.position.destroy(); g.normal.destroy(); g.index.destroy();
-      g.instance.destroy(); g.material.destroy(); g.pattern.destroy(); g.texture?.destroy(); g.paint?.destroy(); g.uv?.destroy(); g.card?.destroy(); g.sway?.destroy(); g.surface?.vertices.destroy(); g.surface?.uniform.destroy();
+      g.instance.destroy(); g.material.destroy(); g.pattern.destroy(); g.course?.destroy(); g.texture?.destroy(); g.paint?.destroy(); g.uv?.destroy(); g.card?.destroy(); g.sway?.destroy(); g.surface?.vertices.destroy(); g.surface?.uniform.destroy();
+    }
+  }
+
+  /** Refuses every group's bad course before anything is let go or made, so a refused call leaves the scene it had. */
+  private static checkGroupCourses(groups: GameGroup[]) {
+    for (const g of groups) {
+      if (!g.course) continue;
+      checkCourse(g.course, { vertices: g.mesh.positions.length / 3, flows: usesFlow(g.patterns, PATTERN_STRIDE), clear: usesClear(g.patterns, PATTERN_STRIDE) });
     }
   }
 
@@ -2791,6 +2835,7 @@ export class GameRenderer {
   /** The arena: what does not move. Setting it makes any kept frame stale. */
   setStatic(groups: GameGroup[]) {
     GameRenderer.checkGroupSpans(groups, false);
+    GameRenderer.checkGroupCourses(groups);
     GameRenderer.release(this.staticGroups);
     this.staticGroups = this.upload(groups);
     this.keptStale = true;
@@ -2800,6 +2845,7 @@ export class GameRenderer {
   /** The movers. Their pool is fixed here; `move` writes into it afterwards. */
   setDynamic(groups: GameGroup[]) {
     GameRenderer.checkGroupSpans(groups, true);
+    GameRenderer.checkGroupCourses(groups);
     GameRenderer.release(this.dynamicGroups);
     this.dynamicGroups = this.upload(groups);
   }
@@ -3192,8 +3238,8 @@ export class GameRenderer {
     return { r, g, b, a: 1 };
   }
 
-  private scenePipeline(patterned: boolean, samples: number, flowing = false, textured = false, carded = false, painted = false, swaying = false, surfaced = false) {
-    return this.scenePipelines.get(GameRenderer.key({ ...this.economy, patterned, flowing, textured, carded, painted, swaying, surfaced, toon: this.look.shading === 'toon' }, samples));
+  private scenePipeline(patterned: boolean, samples: number, flowing = false, textured = false, carded = false, painted = false, swaying = false, surfaced = false, coursed = false) {
+    return this.scenePipelines.get(GameRenderer.key({ ...this.economy, patterned, flowing, textured, carded, painted, swaying, surfaced, coursed, toon: this.look.shading === 'toon' }, samples));
   }
 
   /**
@@ -3207,6 +3253,8 @@ export class GameRenderer {
     const patterned = this.scenePipeline(true, samples);
     if (!plain || !patterned || !this.sceneBind) return;
     const flowing = this.scenePipeline(true, samples, true) ?? patterned;
+    // a coursed group follows its line once its build is in, and until then is drawn as a flow without one
+    const coursed = this.courseBuild ? this.scenePipeline(true, samples, true, false, false, false, false, false, true) : undefined;
     const textured = this.scenePipeline(true, samples, false, true);
     const carded = this.scenePipeline(true, samples, false, false, true);
     // painted builds are toon only, so in any other look these are not there and a painted group is drawn plain
@@ -3230,7 +3278,7 @@ export class GameRenderer {
       // and a card group is drawn as a square, uncut, until its build is in
       const paintedWant = g.paint ? (g.patterned ? paintedPatterned : paintedPlain) : undefined;
       const surfacedWant = g.surface ? ((g.swaying ? surfacedSway : undefined) ?? surfaced) : undefined;
-      const want = surfacedWant ?? swayWant ?? paintedWant ?? (g.flowing ? flowing : g.textured && textured ? textured : g.carded && carded ? carded : g.patterned ? patterned : plain);
+      const want = surfacedWant ?? swayWant ?? paintedWant ?? (g.course && coursed ? coursed : g.flowing ? flowing : g.textured && textured ? textured : g.carded && carded ? carded : g.patterned ? patterned : plain);
       if (want !== on) {
         pass.setPipeline(want);
         if (paintedWant) pass.setBindGroup(1, this.paintBind!);
@@ -3240,7 +3288,7 @@ export class GameRenderer {
       if (swayWant) pass.setBindGroup(1, g.swayBind!);
       if (surfacedWant) pass.setBindGroup(1, g.surface!.bind);
       if (surfacedWant && surfacedWant === surfacedSway) pass.setBindGroup(2, g.swayBind!);
-      this.drawGroup(pass, g, surfacedWant ? 'surfaced' : paintedWant ? 'painted' : want === textured ? 'textured' : want === carded ? 'carded' : null, planes);
+      this.drawGroup(pass, g, surfacedWant ? 'surfaced' : paintedWant ? 'painted' : want === coursed ? 'coursed' : want === textured ? 'textured' : want === carded ? 'carded' : null, planes);
     }
   }
 
@@ -3263,7 +3311,7 @@ export class GameRenderer {
   }
 
   /** One group's buffers and its draw, for the build `extra` names (the buffers it reads past the pattern's), shared by the scene pass and the mirror's. */
-  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'textured' | 'carded' | 'surfaced' | null, planes: Float32Array | null) {
+  private drawGroup(pass: GPURenderPassEncoder, g: Uploaded, extra: 'painted' | 'coursed' | 'textured' | 'carded' | 'surfaced' | null, planes: Float32Array | null) {
     pass.setVertexBuffer(0, g.position);
     pass.setVertexBuffer(1, g.normal);
     pass.setVertexBuffer(2, g.instance);
@@ -3272,6 +3320,7 @@ export class GameRenderer {
     if (extra === 'painted') pass.setVertexBuffer(5, g.paint!);
     else if (extra === 'surfaced') pass.setVertexBuffer(5, g.surface!.vertices);
     else if (extra === 'textured') pass.setVertexBuffer(5, g.texture!);
+    else if (extra === 'coursed') pass.setVertexBuffer(5, g.course!);
     else if (extra === 'carded') {
       pass.setVertexBuffer(5, g.uv!);
       pass.setVertexBuffer(6, g.card!);
@@ -3289,7 +3338,7 @@ export class GameRenderer {
     const toon = this.look.shading === 'toon';
     let mask = (this.economy.shadows !== false ? MIRROR_SHADOWS : 0) | (this.economy.points !== false ? MIRROR_POINTS : 0) | (toon ? MIRROR_TOON : 0);
     if (g.paint && toon && this.paintBind) mask |= MIRROR_PAINTED | (g.patterned ? MIRROR_PATTERNED : 0);
-    else if (g.flowing) mask |= MIRROR_FLOWING | MIRROR_PATTERNED;
+    else if (g.flowing) mask |= MIRROR_FLOWING | MIRROR_PATTERNED | (g.course ? MIRROR_COURSED : 0);
     else if (g.textured) mask |= MIRROR_TEXTURED | MIRROR_PATTERNED;
     else if (g.carded) mask |= MIRROR_CARDED | MIRROR_PATTERNED;
     else if (g.patterned) mask |= MIRROR_PATTERNED;
@@ -3303,7 +3352,7 @@ export class GameRenderer {
     this.mirrorPending.add(mask);
     const v: SceneVariant = {
       shadows: !!(mask & MIRROR_SHADOWS), points: !!(mask & MIRROR_POINTS), toon: !!(mask & MIRROR_TOON), patterned: !!(mask & MIRROR_PATTERNED),
-      flowing: !!(mask & MIRROR_FLOWING), textured: !!(mask & MIRROR_TEXTURED), carded: !!(mask & MIRROR_CARDED), painted: !!(mask & MIRROR_PAINTED), mirrored: true,
+      flowing: !!(mask & MIRROR_FLOWING), textured: !!(mask & MIRROR_TEXTURED), carded: !!(mask & MIRROR_CARDED), painted: !!(mask & MIRROR_PAINTED), coursed: !!(mask & MIRROR_COURSED), mirrored: true,
     };
     const { device } = this.ctx;
     const module = shader(device, sceneSource(v), `game scene ${GameRenderer.key(v)}`);
@@ -3391,7 +3440,7 @@ export class GameRenderer {
         on = want;
       }
       // whole, spans or none: the turned-over view sees what the camera's does not
-      this.drawGroup(pass, g, mask & MIRROR_PAINTED ? 'painted' : mask & MIRROR_TEXTURED ? 'textured' : mask & MIRROR_CARDED ? 'carded' : null, null);
+      this.drawGroup(pass, g, mask & MIRROR_PAINTED ? 'painted' : mask & MIRROR_COURSED ? 'coursed' : mask & MIRROR_TEXTURED ? 'textured' : mask & MIRROR_CARDED ? 'carded' : null, null);
     }
   }
 

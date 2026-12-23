@@ -22,7 +22,7 @@
  */
 
 import { FOG_PHASE_WGSL, FOG_STRUCT_WGSL } from './fog';
-import { FLOW_SPLICES, FLOW_WGSL, spliced } from './flow';
+import { COURSE_SPLICES, FLOW_SPLICES, FLOW_WGSL, spliced } from './flow';
 import { TEXTURE_SPLICES } from './texture';
 import { SURFACE_MATERIAL_WGSL, SURFACE_SPLICES } from './surface';
 import { PAINT_UNIFORM_WGSL, PAINT_WGSL } from './paint';
@@ -101,6 +101,12 @@ export interface SceneVariant {
    * asks (see `flow.ts`), not up front; it needs the group's own vertex stage.
    */
   flowing?: boolean;
+  /**
+   * Whether the flowing build follows a course (`flow.ts`, `FlowCourse`): two more vertex attributes, and ripple, crust
+   * and drift drawn along the line they describe. A flowing build whether or not `flowing` is said, and compiled only
+   * when a group with a course is first handed in.
+   */
+  coursed?: boolean;
   /**
    * Whether the ground texture is built in: the shared array sampled by the
    * world's x and y, its colour modulating the albedo and its alpha the sun's
@@ -889,7 +895,8 @@ export function sceneSource(variant: SceneVariant = {}): string {
  * vertex stage that fills in a `VsOut` is lit as a group is, in the same
  * build. `sceneSource` is this with a group's own.
  */
-export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false, swaying = false, surfaced = false }: SceneVariant = {}): string {
+export function sceneWith(vertex: string, { cullLights = true, points = true, shadows = true, patterned = false, toon = false, matte = false, flowing = false, coursed = false, textured = false, carded = false, coverage = false, painted = false, mirrored = false, swaying = false, surfaced = false }: SceneVariant = {}): string {
+  if (coursed) flowing = true;
   let head = SCENE_HEAD, stage = vertex, material = SCENE_MATERIAL, fragment = SCENE_FRAGMENT;
   let flow = '';
   if (flowing) {
@@ -901,6 +908,13 @@ export function sceneWith(vertex: string, { cullLights = true, points = true, sh
     material += FLOW_WGSL;
     fragment = spliced(spliced(spliced(fragment, FLOW_SPLICES.normal.from, FLOW_SPLICES.normal.to), FLOW_SPLICES.albedo.from, FLOW_SPLICES.albedo.to), FLOW_SPLICES.glow.from, FLOW_SPLICES.glow.to);
     flow = 'const FLOWING: bool = true;\n';
+  }
+  if (coursed) {
+    // the coursed build is the flowing build with the course's place and heading given to the vertex stage and handed on
+    const k = COURSE_SPLICES;
+    head = spliced(head, k.struct.from, k.struct.to, 'coursed');
+    stage = spliced(spliced(stage, k.input.from, k.input.to, 'coursed'), k.vertex.from, k.vertex.to, 'coursed');
+    flow += 'const COURSED: bool = true;\n';
   }
   if (textured) {
     // the textured build is the patterned build with the ground texture's pieces put in: the array and its sampler, the placement's four floats, the sample and the two ways it is used
