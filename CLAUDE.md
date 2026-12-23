@@ -87,7 +87,7 @@ each pins today:
 | pushminer | v0.23.0 | game |
 | artshape-game-template | v0.22.2 | game |
 | coinpush | v0.16.0 | game |
-| artshape (the still-life viewer) | v0.53.0 | render (`Viewer`) |
+| artshape (the still-life viewer) | v0.54.0 | render (`Viewer`) |
 | heist | v0.15.0 | render (`Viewer`) |
 | arena, chess, ooerrace | v0.13.0 | game, and render for stills |
 
