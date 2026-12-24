@@ -245,7 +245,7 @@ What the measurements settled, so nobody has to re-argue it:
   did. A kept static half (`'keep'`) redraws a flowing static group each frame
   and keeps the rest, so it costs what that group costs and no more. Edges,
   foam and banks are the game's to draw as geometry of its own.
-  **A mesh that bends** takes `GameGroup.course` (`FlowCourse`): for every
+  **A mesh that bends**, from 0.56.0, takes `GameGroup.course` (`FlowCourse`): for every
   vertex `place`, how far along and across the line it is, in place of the
   mesh's x and y, and `heading`, the unit way the flow goes there (it may point
   down, where a river goes over an edge, but not along the normal). Ripple,

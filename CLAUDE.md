@@ -209,7 +209,7 @@ What to copy the shape of:
   elsewhere"; `flow.gpu.test.ts` holds that a game that does not ask draws
   the same at any time and compiles nothing, and each kind, the clock, the
   glow and the rest of the checklist; `perf.gpu.test.ts` has its scene.
-- **A course for a flow that bends:** `GameGroup.course` (`FlowCourse`, `flow.ts`: `place`, two floats a vertex, and
+- **A course for a flow that bends:** `GameGroup.course` (`FlowCourse`, `flow.ts`, v0.56.0: `place`, two floats a vertex, and
   `heading`, three) is the flowing build again with the two spliced into its vertex stage (`COURSE_SPLICES`,
   `SceneVariant.coursed`, locations 3 and 12), so the fragment stage and every other build are the text they were.
   `checkCourse` refuses and `packCourse` interleaves, both pure; the renderer's `checkGroupCourses` runs before anything
