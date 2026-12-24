@@ -84,7 +84,7 @@ each pins today:
 | ooergolf | v0.45.0 | game |
 | snappy | v0.48.0 | game, with grass |
 | chopdrop | v0.25.0 | game |
-| pushminer | v0.55.0 | game |
+| pushminer | v0.56.0 | game |
 | artshape-game-template | v0.22.2 | game |
 | coinpush | v0.16.0 | game |
 | artshape (the still-life viewer) | v0.54.0 | render (`Viewer`) |
